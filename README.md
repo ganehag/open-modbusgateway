@@ -206,10 +206,14 @@ matching rule allows the request.
 Use TLS for the MQTT connection in production. When TLS is configured (with
 `ca_cert_path`), the gateway defaults to `tlsv1.2` and `verify_ca_cert` true,
 which verifies both the broker certificate chain against the configured CA and
-the broker hostname. Keep `verify_ca_cert` true in production: setting it to
-`false` disables both CA-chain and hostname verification, making the connection
-insecure and vulnerable to interception or spoofing. Running without
-certificate verification is acceptable only in isolated test environments.
+the broker hostname. `tls_version` accepts `tlsv1.2` and `tlsv1.3`; `tlsv1.3`
+requires a broker and a libmosquitto/OpenSSL build that support TLS 1.3.
+Legacy protocol versions (`tlsv1.0`, `tlsv1.1`, `sslv3`, and so on) are
+rejected during configuration parsing. Keep `verify_ca_cert` true in production:
+setting it to `false` disables both CA-chain and hostname verification, making
+the connection insecure and vulnerable to interception or spoofing. Running
+without certificate verification is acceptable only in isolated test
+environments.
 
 At startup, after the daemon log file is open (or before entering the main loop
 in foreground mode), the gateway logs fixed warning messages without including
@@ -330,8 +334,9 @@ config rule
 `max_inflight_requests` (canonical integer `1`–`256`, default `20`),
 `max_request_timeout` (`1`–`999`, default `60`), `run_as_user`, `run_as_group`,
 `username`, `password`, `client_id`, `qos`, `retain`,
-`mqtt_protocol`, `tls_version`, `clean_session`, certificate paths,
-`verify_ca_cert`, `request_topic`, and `response_topic`.
+`mqtt_protocol`, `tls_version` (`tlsv1.2`, the default, or `tlsv1.3`),
+`clean_session`, certificate paths, `verify_ca_cert`, `request_topic`, and
+`response_topic`.
 
 `clean_session` must be true (`true` or `1`) or omitted; `false`/`0` is rejected
 because queued persistent-session requests can replay after reconnect. When
@@ -387,6 +392,22 @@ serial rules, `serial_id` must name a
 declared `config serial_gateway` entry; `*` matches any serial gateway, subject
 to the rule's other fields. Register ranges are one-based, so zero is not a
 valid rule endpoint.
+
+TCP hostname rules are DNS-pinned during configuration validation. Each
+hostname is resolved once at startup with `getaddrinfo`; startup fails if
+resolution fails or returns no supported numeric address. Up to four unique
+numeric addresses are stored, with IPv4 and IPv6 both retained when available
+(the pinned order alternates IPv4 first, then IPv6, in resolver order) and IPv4
+strings canonicalized. A request must still name the configured hostname
+(case-insensitively), but the Modbus TCP connection uses the first pinned
+numeric address and never re-resolves the hostname per request, preventing DNS
+rebinding. Additional pinned addresses are stored but not currently used for
+connection failover. Restart/reload the gateway when DNS changes for a hostname
+rule; configuration and pinned addresses are loaded at startup (SIGHUP only
+reopens the log). For fixed devices, prefer static CIDR rules so runtime traffic
+does not depend on DNS availability. Programmatically submitted internal
+requests and Lua automation helpers that construct a hostname target directly
+may still resolve that hostname when they open a connection.
 
 ## Lua automation
 
@@ -509,7 +530,12 @@ protocols stricter:
   configuration files are limited to 256 `config rule` sections and 64
   `config serial_gateway` sections.
 - TCP rules require an explicit `port`.
-- Rule hostnames must be real hostnames; use `/32` or CIDR for numeric addresses.
+- Rule hostnames must be real hostnames and are resolved/pinned during startup
+  validation; startup fails if a hostname cannot be resolved. Restart or reload
+  after DNS changes, and use `/32` or CIDR for numeric addresses and static
+  devices.
+- `tls_version` accepts `tlsv1.2` (default) and `tlsv1.3`; legacy TLS versions
+  remain rejected.
 - IPv4-mapped IPv6 CIDRs require prefix `/96` or longer; use IPv4 CIDR syntax
   for IPv4 networks.
 - Serial gateway/rule IDs are restricted to ASCII letters, digits, `_`, `-`,

@@ -15,6 +15,9 @@
 #define REQUEST_FLAG_VERIFY 0x40U
 #define REQUEST_FLAG_VERBOSE 0x80U
 
+// Maximum length of a canonical numeric IPv4/IPv6 string, including NUL.
+#define REQUEST_RESOLVED_IP_LEN 46
+
 typedef struct {
     struct mosquitto *mosq;
 
@@ -23,6 +26,11 @@ typedef struct {
     unsigned long long int cookie;
     uint8_t ip_type;
     char ip[254];
+    // Pinned numeric target selected by a matching hostname filter. The
+    // original hostname remains in ip for logs/automation; resolved_ip_type is
+    // valid only when resolved_ip[0] != '\0'.
+    char resolved_ip[REQUEST_RESOLVED_IP_LEN];
+    uint8_t resolved_ip_type;
     char port[8];
     uint16_t timeout;
     uint8_t slave_id;

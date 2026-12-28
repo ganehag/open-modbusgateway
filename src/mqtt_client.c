@@ -500,6 +500,12 @@ mqtt_message_callback(struct mosquitto *mosq,
         goto done;
     }
 
+    // Automation hooks may have changed the target hostname; keep the pinned
+    // numeric target selected by the post-automation filter match.
+    req->resolved_ip_type = filter_request.resolved_ip_type;
+    memcpy(
+        req->resolved_ip, filter_request.resolved_ip, sizeof(req->resolved_ip));
+
     if (!request_thread_reserve()) {
         error = MQTT_ERROR_MESSAGE;
         mqtt_reply_error(mosq,

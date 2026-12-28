@@ -39,6 +39,9 @@
 // clean_session=false is rejected rather than merely warned about.
 #define CONFIG_PARSER_ERROR_CLEAN_SESSION_REQUIRED -12
 #define CONFIG_PARSER_ERROR_INVALID_MAX_REQUEST_TIMEOUT -13
+// A TCP hostname rule could not be resolved to at least one numeric address
+// during config validation.
+#define CONFIG_PARSER_ERROR_HOSTNAME_RESOLUTION -20
 
 // error codes unique to parse_option_range()
 #define PARSE_OPTION_RANGE_OK 0

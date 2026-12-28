@@ -57,6 +57,12 @@ main(void) {
     CU_add_test(suite2,
                 "test_filter_match_tcp_fail_closed_without_selector",
                 test_filter_match_tcp_fail_closed_without_selector);
+    CU_add_test(suite2,
+                "test_filter_match_hostname_pinned_selection",
+                test_filter_match_hostname_pinned_selection);
+    CU_add_test(suite2,
+                "test_filter_match_hostname_requires_pinned_address",
+                test_filter_match_hostname_requires_pinned_address);
     CU_add_test(
         suite2, "test_multiple_filters_match", test_multiple_filters_match);
 
@@ -190,6 +196,15 @@ main(void) {
     CU_add_test(suite3,
                 "test_validate_config_filter_programmatic_targets",
                 test_validate_config_filter_programmatic_targets);
+    CU_add_test(suite3,
+                "test_config_tls_version_options",
+                test_config_tls_version_options);
+    CU_add_test(suite3,
+                "test_validate_config_hostname_pinning",
+                test_validate_config_hostname_pinning);
+    CU_add_test(suite3,
+                "test_validate_config_rejects_unresolvable_hostname",
+                test_validate_config_rejects_unresolvable_hostname);
 
     CU_pSuite suite4 = CU_add_suite("Trim functions", NULL, NULL);
     CU_add_test(suite4, "test_trim_functions", test_trim_functions);
@@ -299,6 +314,12 @@ main(void) {
     CU_add_test(suite5,
                 "test_mqtt_single_disconnect_event_per_failure",
                 test_mqtt_single_disconnect_event_per_failure);
+    CU_add_test(suite5,
+                "test_mqtt_hostname_filter_records_resolved_ip",
+                test_mqtt_hostname_filter_records_resolved_ip);
+    CU_add_test(suite5,
+                "test_mqtt_hostname_filter_without_pinned_blocks",
+                test_mqtt_hostname_filter_without_pinned_blocks);
 
 #ifdef HAVE_LUA_AUTOMATION
     CU_pSuite suite6 = CU_add_suite("Automation", NULL, NULL);

@@ -25,6 +25,8 @@ void test_filter_match_tcp_port_range_edges(void);
 void test_filter_match_ipv4_mapped_strict(void);
 void test_filter_match_tcp_requires_port_range(void);
 void test_filter_match_tcp_fail_closed_without_selector(void);
+void test_filter_match_hostname_pinned_selection(void);
+void test_filter_match_hostname_requires_pinned_address(void);
 void test_multiple_filters_match(void);
 void test_clear_filters(void);
 
@@ -75,6 +77,9 @@ void test_config_clean_session_requires_true(void);
 void test_validate_config_max_inflight_requests_bounds(void);
 void test_validate_config_filter_fields(void);
 void test_validate_config_filter_programmatic_targets(void);
+void test_config_tls_version_options(void);
+void test_validate_config_hostname_pinning(void);
+void test_validate_config_rejects_unresolvable_hostname(void);
 
 void test_trim_functions(void);
 
@@ -114,6 +119,8 @@ void test_mqtt_request_timeout_limit(void);
 void test_log_reopen_stale_stream_after_many_rotations(void);
 void test_log_reopen_pointer_reuse_does_not_misroute(void);
 void test_mqtt_single_disconnect_event_per_failure(void);
+void test_mqtt_hostname_filter_records_resolved_ip(void);
+void test_mqtt_hostname_filter_without_pinned_blocks(void);
 
 #ifdef HAVE_LUA_AUTOMATION
 void test_automation_callbacks(void);

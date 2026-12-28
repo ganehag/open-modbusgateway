@@ -576,6 +576,11 @@ test_filter_match_tcp_requires_port_range(void) {
     filter->has_hostname = 1;
     filter->has_port_range = 0;
     strncpy(filter->hostname, "example.com", sizeof(filter->hostname) - 1);
+    filter->pinned_address_count = 1;
+    strncpy(filter->pinned_addresses[0],
+            "192.0.2.10",
+            sizeof(filter->pinned_addresses[0]) - 1);
+    filter->pinned_address_types[0] = IP_TYPE_IPV4;
     filter->slave_id = 1;
     filter->function_code = 3;
     filter->register_address_min = 0;
@@ -596,6 +601,8 @@ test_filter_match_tcp_requires_port_range(void) {
     filter->port_min = 502;
     filter->port_max = 502;
     CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+    CU_ASSERT_STRING_EQUAL(request.resolved_ip, "192.0.2.10");
+    CU_ASSERT_EQUAL(request.resolved_ip_type, IP_TYPE_IPV4);
     filter_free(&filter);
 }
 
@@ -644,6 +651,129 @@ test_filter_match_tcp_fail_closed_without_selector(void) {
     request.ip_type = IP_TYPE_IPV4;
     strncpy(request.ip, "192.168.1.42", sizeof(request.ip) - 1);
     CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    filter_free(&filter);
+}
+
+void
+test_filter_match_hostname_pinned_selection(void) {
+    filter_t *filter = calloc(1, sizeof(filter_t));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(filter);
+
+    filter->applies_tcp = 1;
+    filter->has_hostname = 1;
+    strncpy(
+        filter->hostname, "Device.Example.Test", sizeof(filter->hostname) - 1);
+    filter->has_port_range = 1;
+    filter->port_min = 502;
+    filter->port_max = 502;
+    filter->slave_id = 1;
+    filter->function_code = 3;
+    filter->register_address_min = 0;
+    filter->register_address_max = 10;
+    filter->pinned_address_count = 2;
+    strncpy(filter->pinned_addresses[0],
+            "2001:0db8:0000:0000:0000:0000:0000:0020",
+            sizeof(filter->pinned_addresses[0]) - 1);
+    filter->pinned_address_types[0] = IP_TYPE_IPV6;
+    strncpy(filter->pinned_addresses[1],
+            "192.0.2.20",
+            sizeof(filter->pinned_addresses[1]) - 1);
+    filter->pinned_address_types[1] = IP_TYPE_IPV4;
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_HOSTNAME;
+    strncpy(request.ip, "device.example.test", sizeof(request.ip) - 1);
+    strncpy(request.port, "502", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 1;
+    request.register_count = 1;
+
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+    CU_ASSERT_STRING_EQUAL(request.resolved_ip, "2001:db8::20");
+    CU_ASSERT_EQUAL(request.resolved_ip_type, IP_TYPE_IPV6);
+    CU_ASSERT_STRING_EQUAL(request.ip, "device.example.test");
+
+    // Repeated matching picks the same first pinned entry and keeps the
+    // original hostname visible to automation/logging.
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+    CU_ASSERT_STRING_EQUAL(request.resolved_ip, "2001:db8::20");
+    CU_ASSERT_STRING_EQUAL(request.ip, "device.example.test");
+
+    // With an IPv4 entry first, IPv4 is selected and canonicalized.
+    strncpy(filter->pinned_addresses[0],
+            "192.0.2.20",
+            sizeof(filter->pinned_addresses[0]) - 1);
+    filter->pinned_address_types[0] = IP_TYPE_IPV4;
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+    CU_ASSERT_STRING_EQUAL(request.resolved_ip, "192.0.2.20");
+    CU_ASSERT_EQUAL(request.resolved_ip_type, IP_TYPE_IPV4);
+
+    // A hostname mismatch fails closed and clears stale resolved target state.
+    strncpy(request.ip, "other.example.test", sizeof(request.ip) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+    CU_ASSERT_EQUAL(request.resolved_ip[0], '\0');
+
+    filter_free(&filter);
+}
+
+void
+test_filter_match_hostname_requires_pinned_address(void) {
+    filter_t *filter = calloc(1, sizeof(filter_t));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(filter);
+
+    filter->applies_tcp = 1;
+    filter->has_hostname = 1;
+    strncpy(
+        filter->hostname, "device.example.test", sizeof(filter->hostname) - 1);
+    filter->has_port_range = 1;
+    filter->port_min = 502;
+    filter->port_max = 502;
+    filter->slave_id = 1;
+    filter->function_code = 3;
+    filter->register_address_min = 0;
+    filter->register_address_max = 10;
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_HOSTNAME;
+    strncpy(request.ip, "device.example.test", sizeof(request.ip) - 1);
+    strncpy(
+        request.resolved_ip, "203.0.113.9", sizeof(request.resolved_ip) - 1);
+    request.resolved_ip_type = IP_TYPE_IPV4;
+    strncpy(request.port, "502", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 1;
+    request.register_count = 1;
+
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+    CU_ASSERT_EQUAL(request.resolved_ip[0], '\0');
+
+    filter->pinned_address_count = 1;
+    strncpy(filter->pinned_addresses[0],
+            "not-an-ip",
+            sizeof(filter->pinned_addresses[0]) - 1);
+    filter->pinned_address_types[0] = IP_TYPE_IPV4;
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    strncpy(filter->pinned_addresses[0],
+            "192.0.2.20",
+            sizeof(filter->pinned_addresses[0]) - 1);
+    filter->pinned_address_types[0] = IP_TYPE_HOSTNAME;
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    filter->pinned_address_types[0] = IP_TYPE_IPV4;
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+    CU_ASSERT_STRING_EQUAL(request.resolved_ip, "192.0.2.20");
+
+    filter->pinned_address_count = FILTER_MAX_PINNED_ADDRESSES + 1;
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+    CU_ASSERT_EQUAL(request.resolved_ip[0], '\0');
 
     filter_free(&filter);
 }

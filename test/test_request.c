@@ -3,9 +3,12 @@
 #endif
 
 #include <CUnit/Basic.h>
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -14,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -31,13 +35,28 @@ flog(FILE *stream, const char *format, ...) {
     (void)format;
 }
 
+static pthread_mutex_t modbus_result_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int modbus_result_recorded = 0;
+static int modbus_result_succeeded = 0;
+static int modbus_result_first_value = 0;
+static char modbus_result_reason[128] = {0};
+
 void
 automation_queue_modbus_result(const request_t *request,
                                int succeeded,
                                const char *reason) {
-    (void)request;
-    (void)succeeded;
-    (void)reason;
+    pthread_mutex_lock(&modbus_result_mutex);
+    modbus_result_recorded = 1;
+    modbus_result_succeeded = succeeded;
+    modbus_result_first_value =
+        request != NULL && request->register_count > 0 ? request->data[0] : 0;
+    if (reason != NULL) {
+        snprintf(
+            modbus_result_reason, sizeof(modbus_result_reason), "%s", reason);
+    } else {
+        modbus_result_reason[0] = '\0';
+    }
+    pthread_mutex_unlock(&modbus_result_mutex);
 }
 
 void
@@ -804,6 +823,130 @@ test_request_shutdown_rejects_new_work(void) {
     CU_ASSERT_EQUAL(request_wait_for_completion(0), 0);
 }
 
+struct modbus_test_server {
+    int listener_fd;
+    int saw_connection;
+    int served_request;
+};
+
+static void *
+modbus_test_server_thread(void *arg) {
+    struct modbus_test_server *server = (struct modbus_test_server *)arg;
+    struct pollfd poll_fd = {.fd = server->listener_fd, .events = POLLIN};
+    if (poll(&poll_fd, 1, 2000) <= 0) {
+        return NULL;
+    }
+
+    int client_fd = accept(server->listener_fd, NULL, NULL);
+    if (client_fd < 0) {
+        return NULL;
+    }
+    server->saw_connection = 1;
+
+    unsigned char request[260];
+    ssize_t received = 0;
+    struct pollfd client_poll = {.fd = client_fd, .events = POLLIN};
+    if (poll(&client_poll, 1, 2000) > 0) {
+        received = recv(client_fd, request, sizeof(request), 0);
+    }
+    if (received >= 12) {
+        unsigned char response[11];
+        response[0] = request[0];
+        response[1] = request[1];
+        response[2] = 0;
+        response[3] = 0;
+        response[4] = 0;
+        response[5] = 5;
+        response[6] = request[6];
+        response[7] = 3;
+        response[8] = 2;
+        response[9] = 0x12;
+        response[10] = 0x34;
+        if (send(client_fd, response, sizeof(response), MSG_NOSIGNAL) ==
+            (ssize_t)sizeof(response)) {
+            server->served_request = 1;
+        }
+    }
+    close(client_fd);
+    return NULL;
+}
+
+void
+test_handle_request_uses_resolved_ip(void) {
+    int listener_fd = socket(AF_INET, SOCK_STREAM, 0);
+    CU_ASSERT_NOT_EQUAL_FATAL(listener_fd, -1);
+
+    int reuse = 1;
+    setsockopt(listener_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    CU_ASSERT_EQUAL_FATAL(
+        bind(listener_fd, (struct sockaddr *)&address, sizeof(address)), 0);
+    CU_ASSERT_EQUAL_FATAL(listen(listener_fd, 1), 0);
+
+    socklen_t address_len = sizeof(address);
+    CU_ASSERT_EQUAL_FATAL(
+        getsockname(listener_fd, (struct sockaddr *)&address, &address_len), 0);
+
+    struct modbus_test_server server;
+    memset(&server, 0, sizeof(server));
+    server.listener_fd = listener_fd;
+
+    pthread_t thread;
+    int create_result =
+        pthread_create(&thread, NULL, modbus_test_server_thread, &server);
+    CU_ASSERT_EQUAL_FATAL(create_result, 0);
+
+    request_t *request = calloc(1, sizeof(*request));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(request);
+    request->format = 0;
+    request->ip_type = IP_TYPE_HOSTNAME;
+    strncpy(request->ip, "pinned-target.invalid", sizeof(request->ip) - 1);
+    strncpy(
+        request->resolved_ip, "127.0.0.1", sizeof(request->resolved_ip) - 1);
+    request->resolved_ip_type = IP_TYPE_IPV4;
+    snprintf(request->port,
+             sizeof(request->port),
+             "%u",
+             (unsigned int)ntohs(address.sin_port));
+    request->timeout = 2;
+    request->slave_id = 1;
+    request->function = 3;
+    request->register_addr = 0;
+    request->register_count = 1;
+
+    pthread_mutex_lock(&modbus_result_mutex);
+    modbus_result_recorded = 0;
+    modbus_result_succeeded = 0;
+    modbus_result_first_value = 0;
+    modbus_result_reason[0] = '\0';
+    pthread_mutex_unlock(&modbus_result_mutex);
+
+    int submit_result = request_submit_internal(request);
+    CU_ASSERT_EQUAL(submit_result, 0);
+    if (submit_result != 0) {
+        free(request);
+    } else {
+        CU_ASSERT_EQUAL(request_wait_for_completion(3000), 0);
+    }
+
+    pthread_join(thread, NULL);
+    close(listener_fd);
+
+    CU_ASSERT_TRUE(server.saw_connection);
+    CU_ASSERT_TRUE(server.served_request);
+
+    pthread_mutex_lock(&modbus_result_mutex);
+    CU_ASSERT_EQUAL(modbus_result_recorded, 1);
+    CU_ASSERT_EQUAL(modbus_result_succeeded, 1);
+    CU_ASSERT_EQUAL(modbus_result_first_value, 0x1234);
+    pthread_mutex_unlock(&modbus_result_mutex);
+}
+
 int
 main(void) {
     if (CUE_SUCCESS != CU_initialize_registry()) {
@@ -864,6 +1007,9 @@ main(void) {
                 test_request_reserve_and_wait);
     CU_add_test(
         lifecycle, "test_request_inflight_limit", test_request_inflight_limit);
+    CU_add_test(lifecycle,
+                "test_handle_request_uses_resolved_ip",
+                test_handle_request_uses_resolved_ip);
     CU_add_test(lifecycle,
                 "test_request_shutdown_rejects_new_work",
                 test_request_shutdown_rejects_new_work);

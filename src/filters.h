@@ -7,6 +7,9 @@
 #include "iprange.h"
 #include "request.h"
 
+#define FILTER_MAX_PINNED_ADDRESSES 4
+#define FILTER_PINNED_ADDRESS_LEN REQUEST_RESOLVED_IP_LEN
+
 typedef struct filter {
     uint8_t applies_tcp;
     uint8_t applies_serial;
@@ -17,6 +20,12 @@ typedef struct filter {
     uint8_t has_port_range;
     iprange_t iprange;
     char hostname[254];
+    // Hostname rules are resolved once during config validation. Requests
+    // connect only to these pinned numeric addresses (never re-resolved).
+    uint8_t pinned_address_count;
+    char pinned_addresses[FILTER_MAX_PINNED_ADDRESSES]
+                         [FILTER_PINNED_ADDRESS_LEN];
+    uint8_t pinned_address_types[FILTER_MAX_PINNED_ADDRESSES];
     char serial_id[64];
 
     // Port to filter

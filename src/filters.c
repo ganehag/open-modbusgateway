@@ -86,6 +86,53 @@ filter_free(filter_t **head) {
 static int filter_match_tcp(filter_t *filter, request_t *request);
 static int filter_match_serial(filter_t *filter, request_t *request);
 
+static void
+request_clear_resolved_ip(request_t *request) {
+    if (request->format == 0) {
+        request->resolved_ip[0] = '\0';
+        request->resolved_ip_type = 0;
+    }
+}
+
+static int
+filter_select_pinned_address(const filter_t *filter,
+                             char *selected,
+                             size_t selected_size,
+                             uint8_t *selected_type) {
+    if (filter->pinned_address_count == 0 ||
+        filter->pinned_address_count > FILTER_MAX_PINNED_ADDRESSES) {
+        return -1;
+    }
+
+    for (size_t i = 0; i < filter->pinned_address_count; i++) {
+        const char *candidate = filter->pinned_addresses[i];
+        uint8_t type = filter->pinned_address_types[i];
+        struct in_addr ipv4;
+        struct in6_addr ipv6;
+
+        if (memchr(candidate, '\0', FILTER_PINNED_ADDRESS_LEN) == NULL) {
+            continue;
+        }
+        if (type == IP_TYPE_IPV4 && inet_pton(AF_INET, candidate, &ipv4) == 1) {
+            if (inet_ntop(AF_INET, &ipv4, selected, (socklen_t)selected_size) !=
+                NULL) {
+                *selected_type = IP_TYPE_IPV4;
+                return 0;
+            }
+        } else if (type == IP_TYPE_IPV6 &&
+                   inet_pton(AF_INET6, candidate, &ipv6) == 1) {
+            if (inet_ntop(
+                    AF_INET6, &ipv6, selected, (socklen_t)selected_size) !=
+                NULL) {
+                *selected_type = IP_TYPE_IPV6;
+                return 0;
+            }
+        }
+    }
+
+    return -1;
+}
+
 static int
 parse_request_port(const char *port, uint16_t *parsed_port) {
     // Match mqtt_client canonical request-port validation: decimal digits only,
@@ -135,6 +182,7 @@ filter_match(filter_t *head, request_t *request) {
     if (request == NULL) {
         return -1;
     }
+    request_clear_resolved_ip(request);
     filter_t *current = head;
 
     if (current == NULL) {
@@ -181,6 +229,9 @@ static int
 filter_match_tcp(filter_t *filter, request_t *request) {
     char ip[sizeof("::ffff:") + sizeof(request->ip)];
     memset(ip, 0, sizeof(ip));
+    int match_hostname = 0;
+
+    request_clear_resolved_ip(request);
 
     if (filter->has_ip_range) {
         if (request->ip_type == IP_TYPE_IPV4) {
@@ -196,13 +247,15 @@ filter_match_tcp(filter_t *filter, request_t *request) {
             return -1;
         }
     } else if (filter->has_hostname) {
-        // DNS rebinding is not mitigated here: hostname rules compare the
-        // request-supplied hostname string exactly (case-insensitively) and
-        // never resolve it. Address pinning belongs in the request layer.
+        // Compare the requested hostname case-insensitively, but never use it
+        // for the connection: the target comes from startup-pinned numeric
+        // addresses to prevent DNS rebinding.
         if (request->ip_type != IP_TYPE_HOSTNAME ||
-            strcasecmp(filter->hostname, request->ip) != 0) {
+            strcasecmp(filter->hostname, request->ip) != 0 ||
+            filter->pinned_address_count == 0) {
             return -1;
         }
+        match_hostname = 1;
     } else {
         // A TCP rule without any peer selector must fail closed rather than
         // matching every IP.
@@ -232,6 +285,18 @@ filter_match_tcp(filter_t *filter, request_t *request) {
 
     if (request_fits_register_range(filter, request) != 0) {
         return -1;
+    }
+
+    if (match_hostname) {
+        char selected[REQUEST_RESOLVED_IP_LEN];
+        uint8_t selected_type = 0;
+        memset(selected, 0, sizeof(selected));
+        if (filter_select_pinned_address(
+                filter, selected, sizeof(selected), &selected_type) != 0) {
+            return -1;
+        }
+        memcpy(request->resolved_ip, selected, sizeof(request->resolved_ip));
+        request->resolved_ip_type = selected_type;
     }
 
     return 0;

@@ -764,7 +764,9 @@ handle_request(void *arg) {
     if (req->format == 1) {
         ctx = request_modbus_new_rtu(req);
     } else {
-        ctx = modbus_new_tcp_pi(req->ip, req->port);
+        const char *target =
+            req->resolved_ip[0] != '\0' ? req->resolved_ip : req->ip;
+        ctx = modbus_new_tcp_pi(target, req->port);
     }
 
     if (ctx == NULL) {

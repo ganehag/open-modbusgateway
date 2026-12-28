@@ -978,6 +978,11 @@ test_hostname_validation_and_storage(void) {
     CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
     CU_ASSERT_TRUE(config.head->has_hostname);
     CU_ASSERT_STRING_EQUAL(config.head->hostname, long_hostname);
+    config.head->pinned_address_count = 1;
+    strncpy(config.head->pinned_addresses[0],
+            "192.0.2.10",
+            sizeof(config.head->pinned_addresses[0]) - 1);
+    config.head->pinned_address_types[0] = IP_TYPE_IPV4;
 
     request_t request;
     memset(&request, 0, sizeof(request));
@@ -990,6 +995,8 @@ test_hostname_validation_and_storage(void) {
     request.register_addr = 1;
     request.register_count = 1;
     CU_ASSERT_EQUAL(filter_match(config.head, &request), 0);
+    CU_ASSERT_STRING_EQUAL(request.resolved_ip, "192.0.2.10");
+    CU_ASSERT_STRING_EQUAL(request.ip, long_hostname);
     strncpy(request.ip, "other.example.com", sizeof(request.ip) - 1);
     CU_ASSERT_EQUAL(filter_match(config.head, &request), -1);
     config_free_lists(&config);
@@ -2300,7 +2307,7 @@ test_validate_config_filter_selectors(void) {
     CU_ASSERT_EQUAL(validate_config(&config), 0);
 
     filter->has_hostname = 1;
-    strcpy(filter->hostname, "example.com");
+    strcpy(filter->hostname, "localhost");
     CU_ASSERT_EQUAL(validate_config(&config), -16);
     filter->has_hostname = 0;
 
@@ -2321,8 +2328,9 @@ test_validate_config_filter_selectors(void) {
     CU_ASSERT_EQUAL(validate_config(&config), -16);
     strcpy(filter->hostname, "bad host");
     CU_ASSERT_EQUAL(validate_config(&config), -16);
-    strcpy(filter->hostname, "example.com");
+    strcpy(filter->hostname, "localhost");
     CU_ASSERT_EQUAL(validate_config(&config), 0);
+    CU_ASSERT_TRUE(filter->pinned_address_count > 0);
 
     filter_free(&config.head);
 
@@ -2637,10 +2645,11 @@ test_validate_config_filter_programmatic_targets(void) {
     CU_ASSERT_EQUAL(validate_config(&config), 0);
 
     filter->has_hostname = 1;
-    strcpy(filter->hostname, "example.com");
+    strcpy(filter->hostname, "localhost");
     CU_ASSERT_EQUAL(validate_config(&config), -16);
     filter->has_ip_range = 0;
     CU_ASSERT_EQUAL(validate_config(&config), 0);
+    CU_ASSERT_TRUE(filter->pinned_address_count > 0);
 
     filter->hostname[0] = '\0';
     CU_ASSERT_EQUAL(validate_config(&config), -16);
@@ -2648,8 +2657,9 @@ test_validate_config_filter_programmatic_targets(void) {
     CU_ASSERT_EQUAL(validate_config(&config), -16);
     memset(filter->hostname, 'a', sizeof(filter->hostname));
     CU_ASSERT_EQUAL(validate_config(&config), -16);
-    strcpy(filter->hostname, "example.com");
+    strcpy(filter->hostname, "localhost");
     CU_ASSERT_EQUAL(validate_config(&config), 0);
+    CU_ASSERT_TRUE(filter->pinned_address_count > 0);
 
     filter->has_hostname = 0;
     CU_ASSERT_EQUAL(validate_config(&config), -16);
@@ -2663,4 +2673,136 @@ test_validate_config_filter_programmatic_targets(void) {
     CU_ASSERT_EQUAL(validate_config(&config), 0);
 
     filter_free(&config.head);
+}
+
+void
+test_config_tls_version_options(void) {
+    const char *valid_versions[] = {"tlsv1.2", "tlsv1.3"};
+    for (size_t i = 0; i < sizeof(valid_versions) / sizeof(valid_versions[0]);
+         i++) {
+        char text[128];
+        int written = snprintf(text,
+                               sizeof(text),
+                               "config mqtt\n"
+                               "\toption tls_version '%s'\n",
+                               valid_versions[i]);
+        CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(text));
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config), 0);
+        CU_ASSERT_STRING_EQUAL(config.tls_version, valid_versions[i]);
+        config_free_lists(&config);
+    }
+
+    const char *invalid_versions[] = {
+        "", "tlsv1", "tlsv1.0", "tlsv1.1", "sslv2", "sslv3", "tlsv1.4"};
+    for (size_t i = 0;
+         i < sizeof(invalid_versions) / sizeof(invalid_versions[0]);
+         i++) {
+        char text[128];
+        int written = snprintf(text,
+                               sizeof(text),
+                               "config mqtt\n"
+                               "\toption tls_version '%s'\n",
+                               invalid_versions[i]);
+        CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(text));
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config),
+                        CONFIG_PARSER_ERROR_INVALID_TLS_VERSION);
+        config_free_lists(&config);
+    }
+}
+
+void
+test_validate_config_hostname_pinning(void) {
+    config_t config;
+    init_minimal_valid_config(&config);
+    CU_ASSERT_EQUAL(parse_config_text("config rule\n"
+                                      "    option ip 'localhost'\n"
+                                      "    option port '502'\n"
+                                      "    option slave_id '1'\n"
+                                      "    option function '3'\n"
+                                      "    option register_address '1-10'\n",
+                                      &config),
+                    0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    CU_ASSERT_TRUE(config.head->has_hostname);
+    CU_ASSERT_EQUAL(config.head->pinned_address_count, 0);
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    CU_ASSERT_TRUE(config.head->pinned_address_count > 0);
+    CU_ASSERT_TRUE(config.head->pinned_address_count <=
+                   FILTER_MAX_PINNED_ADDRESSES);
+
+    for (size_t i = 0; i < config.head->pinned_address_count; i++) {
+        const char *address = config.head->pinned_addresses[i];
+        uint8_t type = config.head->pinned_address_types[i];
+        CU_ASSERT_NOT_EQUAL(
+            memchr(address, '\0', sizeof(config.head->pinned_addresses[i])),
+            NULL);
+        CU_ASSERT_TRUE(type == IP_TYPE_IPV4 || type == IP_TYPE_IPV6);
+        if (type == IP_TYPE_IPV4) {
+            struct in_addr parsed;
+            CU_ASSERT_EQUAL(inet_pton(AF_INET, address, &parsed), 1);
+        } else if (type == IP_TYPE_IPV6) {
+            struct in6_addr parsed;
+            CU_ASSERT_EQUAL(inet_pton(AF_INET6, address, &parsed), 1);
+        }
+        for (size_t j = i + 1; j < config.head->pinned_address_count; j++) {
+            CU_ASSERT_TRUE(strcmp(address, config.head->pinned_addresses[j]) !=
+                           0);
+        }
+    }
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_HOSTNAME;
+    strncpy(request.ip, "localhost", sizeof(request.ip) - 1);
+    strncpy(request.port, "502", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 1;
+    request.register_count = 1;
+    CU_ASSERT_EQUAL(filter_match(config.head, &request), 0);
+    CU_ASSERT_STRING_EQUAL(request.resolved_ip,
+                           config.head->pinned_addresses[0]);
+    CU_ASSERT_EQUAL(request.resolved_ip_type,
+                    config.head->pinned_address_types[0]);
+    CU_ASSERT_STRING_EQUAL(request.ip, "localhost");
+    config_free_lists(&config);
+}
+
+void
+test_validate_config_rejects_unresolvable_hostname(void) {
+    config_t config;
+    init_minimal_valid_config(&config);
+    CU_ASSERT_EQUAL(parse_config_text("config rule\n"
+                                      "    option ip "
+                                      "'does-not-resolve.invalid'\n"
+                                      "    option port '502'\n"
+                                      "    option slave_id '1'\n"
+                                      "    option function '3'\n"
+                                      "    option register_address '1-10'\n",
+                                      &config),
+                    0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    CU_ASSERT_TRUE(config.head->has_hostname);
+    CU_ASSERT_EQUAL(validate_config(&config),
+                    CONFIG_PARSER_ERROR_HOSTNAME_RESOLUTION);
+    CU_ASSERT_EQUAL(config.head->pinned_address_count, 0);
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_HOSTNAME;
+    strncpy(request.ip, "does-not-resolve.invalid", sizeof(request.ip) - 1);
+    strncpy(request.port, "502", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 1;
+    request.register_count = 1;
+    CU_ASSERT_EQUAL(filter_match(config.head, &request), -1);
+    CU_ASSERT_EQUAL(request.resolved_ip[0], '\0');
+    config_free_lists(&config);
 }

@@ -24,8 +24,10 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <netdb.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -941,7 +943,8 @@ config_parse_file(FILE *file, config_t *config) {
                         return CONFIG_PARSER_ERROR;
                     }
                 } else if (strcmp(name, "tls_version") == 0) {
-                    if (strcmp(value, "tlsv1.2") != 0) {
+                    if (strcmp(value, "tlsv1.2") != 0 &&
+                        strcmp(value, "tlsv1.3") != 0) {
                         return CONFIG_PARSER_ERROR_INVALID_TLS_VERSION;
                     }
 
@@ -1395,6 +1398,129 @@ handle_serial_gateway_row(config_t *config, serial_gateway_t *gateway) {
 }
 
 static int
+append_pinned_candidate(char list[][FILTER_PINNED_ADDRESS_LEN],
+                        size_t *count,
+                        const char *address) {
+    if (count == NULL || address == NULL ||
+        *count >= FILTER_MAX_PINNED_ADDRESSES) {
+        return -1;
+    }
+    size_t length = strlen(address);
+    if (length == 0 || length >= FILTER_PINNED_ADDRESS_LEN) {
+        return -1;
+    }
+    for (size_t i = 0; i < *count; i++) {
+        if (strcmp(list[i], address) == 0) {
+            return 0;
+        }
+    }
+    memcpy(list[*count], address, length + 1);
+    (*count)++;
+    return 0;
+}
+
+static int
+resolve_filter_hostname(filter_t *filter) {
+    memset(filter->pinned_addresses, 0, sizeof(filter->pinned_addresses));
+    memset(
+        filter->pinned_address_types, 0, sizeof(filter->pinned_address_types));
+    filter->pinned_address_count = 0;
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo *result = NULL;
+    if (getaddrinfo(filter->hostname, NULL, &hints, &result) != 0 ||
+        result == NULL) {
+        return -1;
+    }
+
+    char ipv4[FILTER_MAX_PINNED_ADDRESSES][FILTER_PINNED_ADDRESS_LEN];
+    char ipv6[FILTER_MAX_PINNED_ADDRESSES][FILTER_PINNED_ADDRESS_LEN];
+    memset(ipv4, 0, sizeof(ipv4));
+    memset(ipv6, 0, sizeof(ipv6));
+    size_t ipv4_count = 0;
+    size_t ipv6_count = 0;
+
+    for (const struct addrinfo *entry = result; entry != NULL;
+         entry = entry->ai_next) {
+        if (entry->ai_addr == NULL) {
+            continue;
+        }
+        char address[FILTER_PINNED_ADDRESS_LEN];
+        memset(address, 0, sizeof(address));
+
+        if (entry->ai_family == AF_INET) {
+            if (entry->ai_addrlen < sizeof(struct sockaddr_in)) {
+                continue;
+            }
+            const struct sockaddr_in *sin =
+                (const struct sockaddr_in *)(const void *)entry->ai_addr;
+            if (inet_ntop(AF_INET, &sin->sin_addr, address, sizeof(address)) ==
+                NULL) {
+                continue;
+            }
+            append_pinned_candidate(ipv4, &ipv4_count, address);
+        } else if (entry->ai_family == AF_INET6) {
+            if (entry->ai_addrlen < sizeof(struct sockaddr_in6)) {
+                continue;
+            }
+            const struct sockaddr_in6 *sin6 =
+                (const struct sockaddr_in6 *)(const void *)entry->ai_addr;
+            if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+                struct in_addr mapped;
+                memcpy(&mapped, &sin6->sin6_addr.s6_addr[12], sizeof(mapped));
+                if (inet_ntop(AF_INET, &mapped, address, sizeof(address)) ==
+                    NULL) {
+                    continue;
+                }
+                append_pinned_candidate(ipv4, &ipv4_count, address);
+            } else {
+                if (inet_ntop(
+                        AF_INET6, &sin6->sin6_addr, address, sizeof(address)) ==
+                    NULL) {
+                    continue;
+                }
+                append_pinned_candidate(ipv6, &ipv6_count, address);
+            }
+        }
+    }
+    freeaddrinfo(result);
+
+    // Keep both families when available, preferring IPv4 as the first
+    // connection target and alternating until the bounded set is full.
+    size_t ipv4_index = 0;
+    size_t ipv6_index = 0;
+    while (filter->pinned_address_count < FILTER_MAX_PINNED_ADDRESSES &&
+           (ipv4_index < ipv4_count || ipv6_index < ipv6_count)) {
+        if (ipv4_index < ipv4_count) {
+            uint8_t index = filter->pinned_address_count++;
+            memcpy(filter->pinned_addresses[index],
+                   ipv4[ipv4_index],
+                   strlen(ipv4[ipv4_index]) + 1);
+            filter->pinned_address_types[index] = IP_TYPE_IPV4;
+            ipv4_index++;
+        }
+        if (filter->pinned_address_count < FILTER_MAX_PINNED_ADDRESSES &&
+            ipv6_index < ipv6_count) {
+            uint8_t index = filter->pinned_address_count++;
+            memcpy(filter->pinned_addresses[index],
+                   ipv6[ipv6_index],
+                   strlen(ipv6[ipv6_index]) + 1);
+            filter->pinned_address_types[index] = IP_TYPE_IPV6;
+            ipv6_index++;
+        }
+    }
+
+    if (filter->pinned_address_count == 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int
 validate_filter_fields(const filter_t *filter) {
     if (filter == NULL) {
         return -1;
@@ -1546,6 +1672,10 @@ validate_config(config_t *config) {
          filter = filter->next) {
         if (validate_filter_fields(filter) != 0) {
             return -16;
+        }
+        if (filter->applies_tcp && filter->has_hostname &&
+            resolve_filter_hostname(filter) != 0) {
+            return CONFIG_PARSER_ERROR_HOSTNAME_RESOLUTION;
         }
     }
     if (validate_serial_rule_references(config) != 0) {

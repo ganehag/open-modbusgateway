@@ -1616,3 +1616,86 @@ test_mqtt_publish_error_log_visibility(void) {
     unlink(log_path);
     silence_logs();
 }
+
+void
+test_mqtt_hostname_filter_records_resolved_ip(void) {
+    silence_logs();
+    mqtt_test_reset();
+
+    config_t config;
+    serial_gateway_t gateway;
+    setup_basic_config(&config, &gateway);
+
+    filter_t *tcp_filter = calloc(1, sizeof(*tcp_filter));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(tcp_filter);
+    tcp_filter->applies_tcp = 1;
+    tcp_filter->has_hostname = 1;
+    strncpy(tcp_filter->hostname,
+            "device.example.test",
+            sizeof(tcp_filter->hostname) - 1);
+    tcp_filter->pinned_address_count = 1;
+    strncpy(tcp_filter->pinned_addresses[0],
+            "192.0.2.55",
+            sizeof(tcp_filter->pinned_addresses[0]) - 1);
+    tcp_filter->pinned_address_types[0] = IP_TYPE_IPV4;
+    tcp_filter->has_port_range = 1;
+    tcp_filter->port_min = 502;
+    tcp_filter->port_max = 502;
+    tcp_filter->slave_id = 7;
+    tcp_filter->function_code = 3;
+    tcp_filter->register_address_min = 0;
+    tcp_filter->register_address_max = 65535;
+    filter_add(&config.head, tcp_filter);
+
+    const char *payload = "0 4321 2 DEVICE.EXAMPLE.TEST 502 5 7 3 30 2";
+    struct mosquitto_message msg = make_message(payload);
+    mqtt_message_callback(NULL, &config, &msg);
+
+    request_t *captured = mqtt_test_captured_request();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(captured);
+    CU_ASSERT_STRING_EQUAL(captured->ip, "DEVICE.EXAMPLE.TEST");
+    CU_ASSERT_STRING_EQUAL(captured->resolved_ip, "192.0.2.55");
+    CU_ASSERT_EQUAL(captured->resolved_ip_type, IP_TYPE_IPV4);
+    CU_ASSERT_EQUAL(captured->register_addr, 29);
+    CU_ASSERT_EQUAL(mqtt_test_publish_count(), 0);
+
+    free(captured);
+    mqtt_test_release_captured_request();
+    filter_free(&config.head);
+}
+
+void
+test_mqtt_hostname_filter_without_pinned_blocks(void) {
+    silence_logs();
+    mqtt_test_reset();
+
+    config_t config;
+    serial_gateway_t gateway;
+    setup_basic_config(&config, &gateway);
+
+    filter_t *tcp_filter = calloc(1, sizeof(*tcp_filter));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(tcp_filter);
+    tcp_filter->applies_tcp = 1;
+    tcp_filter->has_hostname = 1;
+    strncpy(tcp_filter->hostname,
+            "device.example.test",
+            sizeof(tcp_filter->hostname) - 1);
+    tcp_filter->has_port_range = 1;
+    tcp_filter->port_min = 502;
+    tcp_filter->port_max = 502;
+    tcp_filter->slave_id = 7;
+    tcp_filter->function_code = 3;
+    tcp_filter->register_address_min = 0;
+    tcp_filter->register_address_max = 65535;
+    filter_add(&config.head, tcp_filter);
+
+    const char *payload = "0 4322 2 device.example.test 502 5 7 3 30 2";
+    struct mosquitto_message msg = make_message(payload);
+    mqtt_message_callback(NULL, &config, &msg);
+
+    CU_ASSERT_PTR_NULL(mqtt_test_captured_request());
+    CU_ASSERT_EQUAL(mqtt_test_publish_count(), 1);
+    CU_ASSERT_PTR_NOT_NULL(
+        strstr(mqtt_test_last_payload(), "4322 ERROR: MESSAGE BLOCKED"));
+    filter_free(&config.head);
+}
