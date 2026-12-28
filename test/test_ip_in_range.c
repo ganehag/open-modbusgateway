@@ -202,3 +202,112 @@ test_cidr_to_netmask(void) {
                                          0xff};
     CU_ASSERT_TRUE(memcmp(netmask4.s6_addr, expected_netmask4, 16) == 0);
 }
+
+void
+test_ip_cidr_mapped_prefix_bounds(void) {
+    const char *ambiguous[] = {
+        "::ffff:10.0.0.1/0", "::ffff:10.0.0.1/24", "::ffff:10.0.0.1/95"};
+    for (size_t i = 0; i < sizeof(ambiguous) / sizeof(ambiguous[0]); i++) {
+        iprange_t range;
+        CU_ASSERT_EQUAL(ip_cidr_to_in6(ambiguous[i], &range),
+                        IP_CIDR_INVALID_MAPPED_PREFIX);
+    }
+
+    const char *valid[] = {"::ffff:10.0.0.1/96",
+                           "::ffff:10.0.0.1/97",
+                           "::ffff:10.0.0.1/120",
+                           "::ffff:10.0.0.1/128"};
+    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        iprange_t range;
+        CU_ASSERT_EQUAL(ip_cidr_to_in6(valid[i], &range), IP_CIDR_OK);
+    }
+
+    iprange_t range;
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:10.0.0.1/96", &range), IP_CIDR_OK);
+    CU_ASSERT_EQUAL(ip_in_range("::ffff:203.0.113.5", &range), 0);
+    CU_ASSERT_EQUAL(ip_in_range("2001:db8::1", &range), -1);
+    CU_ASSERT_STRING_EQUAL(ip_cidr_strerror(IP_CIDR_INVALID_MAPPED_PREFIX),
+                           "IP_CIDR_INVALID_MAPPED_PREFIX");
+}
+
+void
+test_ip_cidr_canonical_netmask(void) {
+    const char *invalid[] = {"::1/+64",
+                             "::1/ 64",
+                             "::1/64 ",
+                             "::1/064",
+                             "::1/00",
+                             "::1/-1",
+                             "::1/",
+                             "::1/128a",
+                             "::ffff:10.0.0.1/096",
+                             "::ffff:10.0.0.1/+120"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        iprange_t range;
+        CU_ASSERT_EQUAL(ip_cidr_to_in6(invalid[i], &range),
+                        IP_CIDR_INVALID_CIDR);
+    }
+
+    iprange_t range;
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::1/0", &range),
+                    IP_CIDR_INVALID_MAPPED_PREFIX);
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::1/128", &range), IP_CIDR_OK);
+}
+
+void
+test_ip_cidr_ipv4_syntax(void) {
+    iprange_t range;
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("192.168.1.1/24", &range), IP_CIDR_OK);
+    CU_ASSERT_EQUAL(in6_to_cidr_netmask(&range.netmask), 120);
+    CU_ASSERT_EQUAL(ip_in_range("::ffff:192.168.1.42", &range), 0);
+    CU_ASSERT_EQUAL(ip_in_range("::ffff:192.168.2.42", &range), -1);
+
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("192.168.1.1/32", &range), IP_CIDR_OK);
+    CU_ASSERT_EQUAL(in6_to_cidr_netmask(&range.netmask), 128);
+    CU_ASSERT_EQUAL(ip_in_range("::ffff:192.168.1.1", &range), 0);
+    CU_ASSERT_EQUAL(ip_in_range("::ffff:192.168.1.2", &range), -1);
+
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("192.168.1.1/0", &range), IP_CIDR_OK);
+    CU_ASSERT_EQUAL(in6_to_cidr_netmask(&range.netmask), 96);
+    CU_ASSERT_EQUAL(ip_in_range("::ffff:203.0.113.9", &range), 0);
+
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("192.168.1.1/33", &range),
+                    IP_CIDR_INVALID_CIDR);
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("192.168.1.1/+24", &range),
+                    IP_CIDR_INVALID_CIDR);
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("192.168.1.1/024", &range),
+                    IP_CIDR_INVALID_CIDR);
+}
+
+void
+test_ip_cidr_rejects_mapped_overlap(void) {
+    const char *overlapping[] = {
+        "::/64", "::/0", "::/80", "::ff80:0:0/81", "::fffe:0:0/95"};
+    for (size_t i = 0; i < sizeof(overlapping) / sizeof(overlapping[0]); i++) {
+        iprange_t range;
+        CU_ASSERT_EQUAL(ip_cidr_to_in6(overlapping[i], &range),
+                        IP_CIDR_INVALID_MAPPED_PREFIX);
+    }
+
+    iprange_t range;
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("fe80::/64", &range), IP_CIDR_OK);
+    CU_ASSERT_EQUAL(ip_in_range("fe80::1234", &range), 0);
+    CU_ASSERT_EQUAL(ip_in_range("::ffff:192.168.1.1", &range), -1);
+
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::1/128", &range), IP_CIDR_OK);
+    CU_ASSERT_EQUAL(ip_in_range("::1", &range), 0);
+    CU_ASSERT_EQUAL(ip_in_range("::ffff:127.0.0.1", &range), -1);
+
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("2001:db8::1/64", &range), IP_CIDR_OK);
+    CU_ASSERT_EQUAL(ip_in_range("2001:db8::42", &range), 0);
+    CU_ASSERT_EQUAL(ip_in_range("::ffff:192.168.1.1", &range), -1);
+
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("192.168.1.0/24", &range), IP_CIDR_OK);
+    CU_ASSERT_EQUAL(ip_in_range("::ffff:192.168.1.42", &range), 0);
+    CU_ASSERT_EQUAL(ip_in_range("::ffff:192.168.2.42", &range), -1);
+
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:192.168.1.0/120", &range),
+                    IP_CIDR_OK);
+    CU_ASSERT_EQUAL(ip_in_range("::ffff:192.168.1.42", &range), 0);
+    CU_ASSERT_EQUAL(ip_in_range("fe80::1", &range), -1);
+}

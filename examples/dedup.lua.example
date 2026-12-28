@@ -1,0 +1,127 @@
+-- Example: bounded in-memory duplicate-command suppression for openmmg.
+--
+-- The command identity is the exact request cookie (cookie_text holds the
+-- lossless unsigned decimal string, including on Lua 5.1/5.2 where the numeric
+-- cookie field may lose precision above 2^53). A repeated cookie with the same
+-- operation fingerprint within DEDUP_TTL_MS is rejected as a duplicate; the
+-- same cookie with a different payload is rejected as a conflict. The
+-- fingerprint covers endpoint, flags, target, operation, and values using
+-- length-prefixed fields so delimiter characters cannot cause collisions.
+--
+-- State is in memory only and is lost on restart. Duplicate requests receive
+-- an ERROR reply; this example does not replay cached results because the
+-- embedded Lua environment cannot publish arbitrary MQTT replies. Tune the TTL
+-- to the client's retry contract, and keep MAX_ENTRIES and the number of
+-- values small enough for the Lua 1 MiB memory limit and the per-callback
+-- instruction budget.
+
+-- table.concat/insert/remove/sort in the sandbox require plain tables with no
+-- metatable and bounded dense lengths; this example keeps its arrays plain.
+local DEDUP_TTL_MS = 5 * 60 * 1000
+local MAX_ENTRIES = 256
+
+local entries = {}
+local order = {}
+local order_head = 1
+local order_count = 0
+
+local function add_field(parts, value)
+    local text = tostring(value == nil and "" or value)
+    parts[#parts + 1] = tostring(#text) .. ":" .. text
+end
+
+local function operation_fingerprint(request)
+    local values = request.values or {}
+    local parts = {}
+    add_field(parts, request.format or 0)
+    add_field(parts, request.flags or 0)
+    add_field(parts, request.ip_type)
+    add_field(parts, request.ip)
+    add_field(parts, request.port)
+    add_field(parts, request.serial_id)
+    add_field(parts, request.slave_id or 0)
+    add_field(parts, request.function_code or 0)
+    add_field(parts, request.address or 0)
+    add_field(parts, request.count or 0)
+    add_field(parts, #values)
+    for i = 1, #values do
+        add_field(parts, values[i])
+    end
+    return table.concat(parts)
+end
+
+local function forget(entry)
+    if entries[entry.cookie] == entry then
+        entries[entry.cookie] = nil
+    end
+end
+
+local function remember(entry)
+    if order_count == MAX_ENTRIES then
+        local oldest = order[order_head]
+        order_head = (order_head % MAX_ENTRIES) + 1
+        if oldest ~= nil then
+            forget(oldest)
+        end
+    else
+        order_count = order_count + 1
+    end
+
+    entries[entry.cookie] = entry
+    local slot = ((order_head + order_count - 2) % MAX_ENTRIES) + 1
+    order[slot] = entry
+end
+
+local function expire(now)
+    while order_count > 0 do
+        local entry = order[order_head]
+        if entry == nil or entry.expires > now then
+            return
+        end
+        forget(entry)
+        order[order_head] = nil
+        order_head = (order_head % MAX_ENTRIES) + 1
+        order_count = order_count - 1
+    end
+end
+
+function on_before_request(request)
+    local now, now_err = gateway.now_ms()
+    if type(now) ~= "number" then
+        local reason = now_err or "monotonic clock unavailable"
+        return false, "duplicate suppression unavailable: " .. tostring(reason)
+    end
+    expire(now)
+
+    local cookie = request.cookie_text or tostring(request.cookie)
+    local fingerprint = operation_fingerprint(request)
+    local entry = entries[cookie]
+
+    if entry ~= nil and entry.expires <= now then
+        entries[cookie] = nil
+        entry = nil
+    end
+
+    if entry ~= nil then
+        if entry.fingerprint ~= fingerprint then
+            return false, "duplicate command ID with different payload"
+        end
+        return false, "duplicate command"
+    end
+
+    -- Mark before execution. If the core later rejects the request, the mark
+    -- expires after DEDUP_TTL_MS instead of allowing a duplicate execution.
+    remember({
+        cookie = cookie,
+        fingerprint = fingerprint,
+        expires = now + DEDUP_TTL_MS,
+    })
+end
+
+function on_timer(event)
+    local now = gateway.now_ms()
+    if type(now) ~= "number" then
+        return
+    end
+    expire(now)
+end

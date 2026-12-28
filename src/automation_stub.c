@@ -78,7 +78,7 @@ void
 automation_queue_modbus_result(const request_t *request,
                                int succeeded,
                                const char *reason) {
-    if (request == NULL) {
+    if (request == NULL || request->internal) {
         return;
     }
     if (succeeded) {

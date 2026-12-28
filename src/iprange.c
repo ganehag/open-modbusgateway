@@ -59,6 +59,32 @@ ip_in_range(const char *ip, const iprange_t *iprange) {
     return 0;
 }
 
+// Parse the CIDR suffix as canonical decimal digits only. Signs, whitespace,
+// leading zeros (except the value "0"), and trailing characters are rejected.
+static int
+parse_canonical_prefix(const char *text, int maximum, int *prefix) {
+    if (text == NULL || text[0] == '\0') {
+        return -1;
+    }
+    if (text[0] == '0' && text[1] != '\0') {
+        return -1;
+    }
+
+    int value = 0;
+    for (const char *cursor = text; *cursor != '\0'; cursor++) {
+        if (*cursor < '0' || *cursor > '9') {
+            return -1;
+        }
+        value = value * 10 + (*cursor - '0');
+        if (value > maximum) {
+            return -1;
+        }
+    }
+
+    *prefix = value;
+    return 0;
+}
+
 int
 ip_cidr_to_in6(const char *ip_cidr, iprange_t *range) {
     // ensure ip_cidr is not NULL
@@ -82,25 +108,72 @@ ip_cidr_to_in6(const char *ip_cidr, iprange_t *range) {
     *slash = '\0';
     slash++;
 
-    // parse ip and store in range->ipaddr
+    // Accept plain IPv4 CIDR syntax by mapping it into ::ffff:0:0/96, and
+    // accept IPv6 (including IPv4-mapped) notation directly.
+    int address_is_ipv4 = 0;
+    struct in_addr ipv4;
     if (inet_pton(AF_INET6, ip, &(range->ipaddr)) != 1) {
-        return IP_CIDR_INVALID_IP;
+        if (inet_pton(AF_INET, ip, &ipv4) != 1) {
+            return IP_CIDR_INVALID_IP;
+        }
+        memset(&(range->ipaddr), 0, sizeof(range->ipaddr));
+        range->ipaddr.s6_addr[10] = 0xff;
+        range->ipaddr.s6_addr[11] = 0xff;
+        memcpy(&(range->ipaddr.s6_addr[12]), &ipv4, sizeof(ipv4));
+        address_is_ipv4 = 1;
     }
 
-    // Parse the CIDR mask strictly so overflow and trailing characters cannot
-    // be treated as a valid address range.
-    errno = 0;
-    char *end = NULL;
-    long parsed_netmask = strtol(slash, &end, 10);
-    if (errno != 0 || end == slash || *end != '\0' || parsed_netmask < 0 ||
-        parsed_netmask > 128) {
+    int prefix = 0;
+    int max_prefix = address_is_ipv4 ? 32 : 128;
+    if (parse_canonical_prefix(slash, max_prefix, &prefix) != 0) {
         return IP_CIDR_INVALID_CIDR;
     }
-    int netmask = (int)parsed_netmask;
+
+    int netmask_prefix = prefix;
+    if (address_is_ipv4) {
+        // IPv4 prefixes map as /96 + IPv4 prefix length (0..32 -> 96..128).
+        netmask_prefix = 96 + prefix;
+    }
 
     // create netmask using cidr_to_netmask function
-    if (cidr_to_netmask(netmask, &(range->netmask)) != 0) {
+    if (cidr_to_netmask(netmask_prefix, &(range->netmask)) != 0) {
         return IP_CIDR_INVALID_CIDR;
+    }
+
+    if (!address_is_ipv4 && prefix < 96) {
+        // Reject IPv6 prefixes shorter than /96 whose network intersects the
+        // IPv4-mapped block ::ffff:0:0/96. This covers both mapped destinations
+        // with ambiguous prefixes and broad or crafted IPv6 rules such as
+        // ::/0, ::/64, ::/80, and overlapping /81-/95 prefixes. Non-overlapping
+        // IPv6 ranges (link-local, loopback, global) remain valid.
+        static const uint8_t mapped_prefix[16] = {0x00,
+                                                  0x00,
+                                                  0x00,
+                                                  0x00,
+                                                  0x00,
+                                                  0x00,
+                                                  0x00,
+                                                  0x00,
+                                                  0x00,
+                                                  0x00,
+                                                  0xff,
+                                                  0xff,
+                                                  0x00,
+                                                  0x00,
+                                                  0x00,
+                                                  0x00};
+        int overlaps = 1;
+        for (int i = 0; i < 16; i++) {
+            uint8_t mask = range->netmask.s6_addr[i];
+            if ((range->ipaddr.s6_addr[i] & mask) !=
+                (mapped_prefix[i] & mask)) {
+                overlaps = 0;
+                break;
+            }
+        }
+        if (overlaps) {
+            return IP_CIDR_INVALID_MAPPED_PREFIX;
+        }
     }
 
     return IP_CIDR_OK;
@@ -159,7 +232,7 @@ in6_addr_to_string(const struct in6_addr *addr, char *str) {
     return 0;
 }
 
-char *
+const char *
 ip_cidr_strerror(const int error_code) {
     switch (error_code) {
     case IP_CIDR_OK:
@@ -170,6 +243,8 @@ ip_cidr_strerror(const int error_code) {
         return "IP_CIDR_INVALID_IP";
     case IP_CIDR_INVALID_CIDR:
         return "IP_CIDR_INVALID_CIDR";
+    case IP_CIDR_INVALID_MAPPED_PREFIX:
+        return "IP_CIDR_INVALID_MAPPED_PREFIX";
     default:
         return "IP_CIDR_UNKNOWN_ERROR";
     }

@@ -1,5 +1,8 @@
 -- This file is loaded once when configured through `config automation`.
 -- Define only the callbacks that your deployment needs.
+--
+-- The embedded sandbox disables dynamic code loading, Lua pattern matching,
+-- collectgarbage, and bulk table operations on tables with metatables.
 
 function on_mqtt_connected(event)
     gateway.log("MQTT connected at " .. event.timestamp_ms)
@@ -22,6 +25,9 @@ function on_before_write_registers(request)
     end
 
     -- Auxiliary calls use the same configured target and still obey filters.
+    -- Synchronous read_registers/write_registers and asynchronous
+    -- submit_write_to share a per-callback submission quota (16); over quota
+    -- they return nil and "submission quota exceeded".
     -- local values, err = gateway.read_registers(200, 1)
     -- assert(values, err)
     -- assert(gateway.write_registers(201, { values[1] }))
@@ -37,8 +43,14 @@ end
 local watched_register = 401
 local reset_value = 0
 local inactivity_ms = 30 * 60 * 1000
+local retry_delay_ms = 60 * 1000
 local last_write_ms
 local reset_target
+local reset_armed = false
+local reset_in_flight = false
+local retry_at_ms
+local watch_generation = 0
+local in_flight_generation
 
 function on_modbus_succeeded(event)
     local count = event.function_code == 6 and 1 or event.register_count
@@ -47,20 +59,57 @@ function on_modbus_succeeded(event)
        and watched_register < event.register_address + count then
         last_write_ms = event.timestamp_ms
         reset_target = event.target
+        reset_armed = true
+        watch_generation = watch_generation + 1
     end
 end
 
+-- Queue the reset from on_timer instead of from request/result callbacks, so
+-- a slow device cannot block MQTT processing. Failed submissions and internal
+-- writes are retried after retry_delay_ms instead of on every timer tick.
 function on_timer(event)
-    if not reset_target or not last_write_ms
-       or event.timestamp_ms - last_write_ms < inactivity_ms then
+    if not reset_armed or reset_in_flight or not reset_target
+       or not last_write_ms then
+        return
+    end
+    if event.timestamp_ms - last_write_ms < inactivity_ms then
+        return
+    end
+    if retry_at_ms and event.timestamp_ms < retry_at_ms then
         return
     end
 
-    -- Clear first so a failed reset does not retry every second.
-    last_write_ms = nil
-    local ok, err = gateway.write_registers_to(
+    in_flight_generation = watch_generation
+    local ok, err = gateway.submit_write_to(
         reset_target, watched_register, { reset_value })
-    if not ok then
-        gateway.log("inactivity reset failed: " .. err)
+    if ok then
+        reset_in_flight = true
+        retry_at_ms = nil
+    else
+        retry_at_ms = event.timestamp_ms + retry_delay_ms
+        gateway.log("inactivity reset submission failed: " .. tostring(err))
+    end
+end
+
+-- gateway.submit_write_to is rejected while on_internal_write is running, so
+-- a write result cannot recursively enqueue more internal writes. on_timer can
+-- still schedule the retry later.
+function on_internal_write(event)
+    if event.function_code ~= 16
+       or event.register_address ~= watched_register then
+        return
+    end
+
+    reset_in_flight = false
+    if event.name == "internal_write_succeeded" then
+        retry_at_ms = nil
+        -- Only disarm if no newer external write arrived while this reset was
+        -- in flight.
+        if in_flight_generation == watch_generation then
+            reset_armed = false
+        end
+    else
+        retry_at_ms = event.timestamp_ms + retry_delay_ms
+        gateway.log("inactivity reset failed: " .. tostring(event.reason))
     end
 end

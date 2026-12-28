@@ -127,6 +127,148 @@ test_filter_match(void) {
 }
 
 void
+test_filter_match_tcp_port_canonical(void) {
+    filter_t *filter = calloc(1, sizeof(filter_t));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(filter);
+
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:192.168.1.1/128", &filter->iprange),
+                    0);
+    filter->applies_tcp = 1;
+    filter->has_ip_range = 1;
+    filter->has_port_range = 1;
+    filter->port_min = 502;
+    filter->port_max = 505;
+    filter->slave_id = 1;
+    filter->function_code = 3;
+    filter->register_address_min = 0;
+    filter->register_address_max = 10;
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_IPV6;
+    strncpy(request.ip, "::ffff:192.168.1.1", sizeof(request.ip) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 0;
+    request.register_count = 1;
+
+    const char *valid_ports[] = {"502", "503", "505"};
+    for (size_t i = 0; i < sizeof(valid_ports) / sizeof(valid_ports[0]); i++) {
+        memset(request.port, 0, sizeof(request.port));
+        strncpy(request.port, valid_ports[i], sizeof(request.port) - 1);
+        CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+    }
+
+    const char *invalid_ports[] = {"",
+                                   "0",
+                                   "000",
+                                   "0502",
+                                   "00502",
+                                   "+502",
+                                   "-502",
+                                   " 502",
+                                   "502 ",
+                                   "50 2",
+                                   "502x",
+                                   "502.0",
+                                   "\t502",
+                                   "502\n"};
+    for (size_t i = 0; i < sizeof(invalid_ports) / sizeof(invalid_ports[0]);
+         i++) {
+        memset(request.port, 0, sizeof(request.port));
+        strncpy(request.port, invalid_ports[i], sizeof(request.port) - 1);
+        CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+    }
+
+    filter_free(&filter);
+}
+
+void
+test_filter_match_tcp_port_range_edges(void) {
+    filter_t *filter = calloc(1, sizeof(filter_t));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(filter);
+
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:192.168.1.1/128", &filter->iprange),
+                    0);
+    filter->applies_tcp = 1;
+    filter->has_ip_range = 1;
+    filter->has_port_range = 1;
+    filter->slave_id = 1;
+    filter->function_code = 3;
+    filter->register_address_min = 0;
+    filter->register_address_max = 10;
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_IPV6;
+    strncpy(request.ip, "::ffff:192.168.1.1", sizeof(request.ip) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 0;
+    request.register_count = 1;
+
+    // Exact low-boundary port.
+    filter->port_min = 1;
+    filter->port_max = 1;
+    strncpy(request.port, "1", sizeof(request.port) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+    memset(request.port, 0, sizeof(request.port));
+    strncpy(request.port, "0", sizeof(request.port) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+    memset(request.port, 0, sizeof(request.port));
+    strncpy(request.port, "2", sizeof(request.port) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+    memset(request.port, 0, sizeof(request.port));
+    strncpy(request.port, "01", sizeof(request.port) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    // Inclusive/exclusive edges around an interior range.
+    filter->port_min = 502;
+    filter->port_max = 505;
+    const struct {
+        const char *port;
+        int expected;
+    } range_cases[] = {
+        {"501", -1}, {"502", 0}, {"503", 0}, {"505", 0}, {"506", -1}};
+    for (size_t i = 0; i < sizeof(range_cases) / sizeof(range_cases[0]); i++) {
+        memset(request.port, 0, sizeof(request.port));
+        strncpy(request.port, range_cases[i].port, sizeof(request.port) - 1);
+        CU_ASSERT_EQUAL(filter_match(filter, &request),
+                        range_cases[i].expected);
+    }
+
+    // Upper uint16_t boundary.
+    filter->port_min = UINT16_MAX;
+    filter->port_max = UINT16_MAX;
+    memset(request.port, 0, sizeof(request.port));
+    strncpy(request.port, "65535", sizeof(request.port) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+    memset(request.port, 0, sizeof(request.port));
+    strncpy(request.port, "65534", sizeof(request.port) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+    memset(request.port, 0, sizeof(request.port));
+    strncpy(request.port, "65536", sizeof(request.port) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    // Full valid port span.
+    filter->port_min = 1;
+    filter->port_max = UINT16_MAX;
+    memset(request.port, 0, sizeof(request.port));
+    strncpy(request.port, "65535", sizeof(request.port) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+    memset(request.port, 0, sizeof(request.port));
+    strncpy(request.port, "1", sizeof(request.port) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+    memset(request.port, 0, sizeof(request.port));
+    strncpy(request.port, "65536", sizeof(request.port) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    filter_free(&filter);
+}
+
+void
 test_filter_match_without_filters(void) {
     request_t request;
     memset(&request, 0, sizeof(request));
@@ -336,4 +478,172 @@ test_multiple_filters_match(void) {
 
     // cleanup
     filter_free(&filters_head);
+}
+
+void
+test_filter_match_ipv4_mapped_strict(void) {
+    filter_t *filter = calloc(1, sizeof(filter_t));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(filter);
+
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:192.168.1.0/120", &filter->iprange),
+                    0);
+    filter->applies_tcp = 1;
+    filter->has_ip_range = 1;
+    filter->has_port_range = 1;
+    filter->port_min = 502;
+    filter->port_max = 502;
+    filter->slave_id = 1;
+    filter->function_code = 3;
+    filter->register_address_min = 0;
+    filter->register_address_max = 10;
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_IPV4;
+    strncpy(request.ip, "192.168.1.42", sizeof(request.ip) - 1);
+    strncpy(request.port, "502", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 1;
+    request.register_count = 1;
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+
+    memset(request.ip, 0, sizeof(request.ip));
+    strncpy(request.ip, "192.168.2.42", sizeof(request.ip) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    memset(request.ip, 0, sizeof(request.ip));
+    request.ip_type = IP_TYPE_IPV6;
+    strncpy(request.ip, "::ffff:192.168.1.42", sizeof(request.ip) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+
+    memset(request.ip, 0, sizeof(request.ip));
+    strncpy(request.ip, "2001:db8::1", sizeof(request.ip) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:0.0.0.0/96", &filter->iprange), 0);
+    memset(request.ip, 0, sizeof(request.ip));
+    request.ip_type = IP_TYPE_IPV4;
+    strncpy(request.ip, "203.0.113.9", sizeof(request.ip) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+
+    memset(request.ip, 0, sizeof(request.ip));
+    request.ip_type = IP_TYPE_IPV6;
+    strncpy(request.ip, "2001:db8::1", sizeof(request.ip) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    filter_free(&filter);
+}
+
+void
+test_filter_match_tcp_requires_port_range(void) {
+    filter_t *filter = calloc(1, sizeof(filter_t));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(filter);
+
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:192.168.1.0/120", &filter->iprange),
+                    0);
+    filter->applies_tcp = 1;
+    filter->has_ip_range = 1;
+    filter->has_port_range = 0;
+    filter->slave_id = 1;
+    filter->function_code = 3;
+    filter->register_address_min = 0;
+    filter->register_address_max = 10;
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_IPV4;
+    strncpy(request.ip, "192.168.1.42", sizeof(request.ip) - 1);
+    strncpy(request.port, "502", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 1;
+    request.register_count = 1;
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+    CU_ASSERT_EQUAL(filter_match_one(filter, &request), -1);
+
+    filter->has_port_range = 1;
+    filter->port_min = 502;
+    filter->port_max = 502;
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+    filter_free(&filter);
+
+    filter = calloc(1, sizeof(filter_t));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(filter);
+    filter->applies_tcp = 1;
+    filter->has_hostname = 1;
+    filter->has_port_range = 0;
+    strncpy(filter->hostname, "example.com", sizeof(filter->hostname) - 1);
+    filter->slave_id = 1;
+    filter->function_code = 3;
+    filter->register_address_min = 0;
+    filter->register_address_max = 10;
+
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_HOSTNAME;
+    strncpy(request.ip, "example.com", sizeof(request.ip) - 1);
+    strncpy(request.port, "502", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 1;
+    request.register_count = 1;
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    filter->has_port_range = 1;
+    filter->port_min = 502;
+    filter->port_max = 502;
+    CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+    filter_free(&filter);
+}
+
+void
+test_filter_match_tcp_fail_closed_without_selector(void) {
+    filter_t *filter = calloc(1, sizeof(filter_t));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(filter);
+
+    filter->applies_tcp = 1;
+    filter->has_ip_range = 0;
+    filter->has_hostname = 0;
+    filter->has_port_range = 1;
+    filter->port_min = 502;
+    filter->port_max = 502;
+    filter->slave_id = 1;
+    filter->function_code = 3;
+    filter->register_address_min = 0;
+    filter->register_address_max = 10;
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_IPV4;
+    strncpy(request.ip, "192.168.1.42", sizeof(request.ip) - 1);
+    strncpy(request.port, "502", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 1;
+    request.register_count = 1;
+
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+    CU_ASSERT_EQUAL(filter_match_one(filter, &request), -1);
+
+    memset(request.ip, 0, sizeof(request.ip));
+    request.ip_type = IP_TYPE_IPV6;
+    strncpy(request.ip, "::1", sizeof(request.ip) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    memset(request.ip, 0, sizeof(request.ip));
+    request.ip_type = IP_TYPE_HOSTNAME;
+    strncpy(request.ip, "example.com", sizeof(request.ip) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    filter->has_port_range = 0;
+    memset(request.ip, 0, sizeof(request.ip));
+    request.ip_type = IP_TYPE_IPV4;
+    strncpy(request.ip, "192.168.1.42", sizeof(request.ip) - 1);
+    CU_ASSERT_EQUAL(filter_match(filter, &request), -1);
+
+    filter_free(&filter);
 }

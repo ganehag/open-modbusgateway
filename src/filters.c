@@ -87,6 +87,27 @@ static int filter_match_tcp(filter_t *filter, request_t *request);
 static int filter_match_serial(filter_t *filter, request_t *request);
 
 static int
+parse_request_port(const char *port, uint16_t *parsed_port) {
+    // Match mqtt_client canonical request-port validation: decimal digits only,
+    // no leading zeros or signs, and a value within 1..UINT16_MAX.
+    if (parsed_port == NULL || port == NULL || port[0] < '1' || port[0] > '9' ||
+        strspn(port, "0123456789") != strlen(port)) {
+        return -1;
+    }
+
+    char *end = NULL;
+    errno = 0;
+    unsigned long value = strtoul(port, &end, 10);
+    if (errno != 0 || end == port || *end != '\0' || value == 0 ||
+        value > UINT16_MAX) {
+        return -1;
+    }
+
+    *parsed_port = (uint16_t)value;
+    return 0;
+}
+
+static int
 request_fits_register_range(const filter_t *filter, const request_t *request) {
     uint32_t end = request->register_addr;
 
@@ -167,8 +188,6 @@ filter_match_tcp(filter_t *filter, request_t *request) {
         } else if (request->ip_type == IP_TYPE_IPV6) {
             strncpy(ip, request->ip, sizeof(ip));
             ip[sizeof(ip) - 1] = '\0';
-        } else if (request->ip_type == IP_TYPE_HOSTNAME) {
-            return -1;
         } else {
             return -1;
         }
@@ -177,24 +196,30 @@ filter_match_tcp(filter_t *filter, request_t *request) {
             return -1;
         }
     } else if (filter->has_hostname) {
+        // DNS rebinding is not mitigated here: hostname rules compare the
+        // request-supplied hostname string exactly (case-insensitively) and
+        // never resolve it. Address pinning belongs in the request layer.
         if (request->ip_type != IP_TYPE_HOSTNAME ||
             strcasecmp(filter->hostname, request->ip) != 0) {
             return -1;
         }
+    } else {
+        // A TCP rule without any peer selector must fail closed rather than
+        // matching every IP.
+        return -1;
     }
 
-    if (filter->has_port_range) {
-        char *end = NULL;
-        errno = 0;
-        unsigned long parsed_port = strtoul(request->port, &end, 10);
-        if (errno != 0 || end == request->port || *end != '\0' ||
-            parsed_port == 0 || parsed_port > UINT16_MAX) {
-            return -1;
-        }
-        uint16_t port = (uint16_t)parsed_port;
-        if (port < filter->port_min || port > filter->port_max) {
-            return -1;
-        }
+    // TCP rules must always include an explicit port range. Fail closed for
+    // any manually constructed TCP filter that lacks one.
+    if (!filter->has_port_range) {
+        return -1;
+    }
+    uint16_t port = 0;
+    if (parse_request_port(request->port, &port) != 0) {
+        return -1;
+    }
+    if (port < filter->port_min || port > filter->port_max) {
+        return -1;
     }
 
     if (filter->slave_id != request->slave_id) {

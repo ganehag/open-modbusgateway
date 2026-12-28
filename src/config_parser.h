@@ -10,6 +10,14 @@
 #define MAX_LINE_LEN 512
 #define MAX_RANGES 8
 
+// Bounds on config-controlled resource usage. These prevent a malformed or
+// operator-misconfigured file from exhausting threads or unbounded memory.
+#define CONFIG_MAX_INFLIGHT_REQUESTS 256U
+#define CONFIG_MAX_RULES 256U
+#define CONFIG_MAX_SERIAL_GATEWAYS 64U
+#define CONFIG_DEFAULT_MAX_REQUEST_TIMEOUT 60U
+#define CONFIG_MAX_REQUEST_TIMEOUT 999U
+
 // define some error codes
 #define CONFIG_PARSER_OK 0
 #define CONFIG_PARSER_ERROR -1
@@ -20,7 +28,17 @@
 #define CONFIG_PARSER_ERROR_INVALID_FUNCTION_CODE -6
 #define CONFIG_PARSER_ERROR_INVALID_REGISTER_ADDRESS -7
 #define CONFIG_PARSER_ERROR_INVALID_TLS_VERSION -8
+// Rejected IPv6 CIDR whose network intersects ::ffff:0:0/96 (for example
+// ambiguous mapped prefixes such as ::ffff:10.0.0.1/24 or broad IPv6 rules
+// such as ::/0, ::/64, ::/80, and overlapping /81-/95 prefixes).
+#define CONFIG_PARSER_ERROR_AMBIGUOUS_MAPPED_CIDR -9
 #define CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY -10
+// A rule's serial_id references a serial_gateway id that was not configured.
+#define CONFIG_PARSER_ERROR_UNKNOWN_SERIAL_GATEWAY -11
+// Persistent MQTT sessions may replay queued requests after reconnect, so
+// clean_session=false is rejected rather than merely warned about.
+#define CONFIG_PARSER_ERROR_CLEAN_SESSION_REQUIRED -12
+#define CONFIG_PARSER_ERROR_INVALID_MAX_REQUEST_TIMEOUT -13
 
 // error codes unique to parse_option_range()
 #define PARSE_OPTION_RANGE_OK 0
@@ -93,6 +111,7 @@ typedef struct {
     uint16_t timeout;
     uint16_t reconnect_delay;
     uint16_t max_inflight_requests;
+    uint16_t max_request_timeout;
 
     // tls stuff
     char ca_cert_path[256];
@@ -108,6 +127,10 @@ typedef struct {
 
     char automation_script[256];
 
+    // Optional runtime privilege drop identities (resolved by main).
+    char run_as_user[64];
+    char run_as_group[64];
+
     // filter
     filter_t *head;
     serial_gateway_t *serial_head;
@@ -116,7 +139,9 @@ typedef struct {
 char *trim_token(char *str, char trim_char, size_t len);
 char *trim_left(char *str, size_t len);
 char *trim(char *str, size_t len);
-uint32_t strto_uint32(const char *str, char **endptr, int base);
+// Canonical unsigned integer parser: decimal digits only, no signs, whitespace,
+// or leading zeros (except "0"). Sets errno to EINVAL/ERANGE on failure.
+uint32_t strto_uint32(const char *str, const char **endptr, int base);
 char *strsep_ws(char **str);
 
 // Parse the config file, and call the callback function for each config rule

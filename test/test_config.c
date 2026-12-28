@@ -1,9 +1,14 @@
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "../src/config_parser.h"
 #include "../src/filters.h"
 #include "test.h"
+
+void test_validate_config_max_inflight_requests_bounds(void);
+void test_validate_config_filter_fields(void);
+void test_validate_config_filter_programmatic_targets(void);
 
 // struct to handle expected port and register values
 typedef struct {
@@ -58,7 +63,10 @@ const char file_content_serial_gateway[] = "config serial_gateway\n"
                                            "    option stop_bits '1'\n"
                                            "    option slave_id '3'\n";
 
-const char file_content_serial_rule[] = "config rule\n"
+const char file_content_serial_rule[] = "config serial_gateway\n"
+                                        "    option id 'ttyusb0'\n"
+                                        "    option device '/dev/ttyUSB0'\n"
+                                        "config rule\n"
                                         "    option serial_id 'ttyusb0'\n"
                                         "    option slave_id '3'\n"
                                         "    option function '3'\n"
@@ -72,6 +80,63 @@ static void
 config_free_lists(config_t *config) {
     filter_free(&config->head);
     serial_gateway_free(&config->serial_head);
+}
+
+static int
+parse_config_bytes(const char *data, size_t length, config_t *config) {
+    FILE *file = tmpfile();
+    if (file == NULL) {
+        return CONFIG_PARSER_ERROR;
+    }
+    if (length > 0 && fwrite(data, 1, length, file) != length) {
+        fclose(file);
+        return CONFIG_PARSER_ERROR;
+    }
+    rewind(file);
+    int error = config_parse_file(file, config);
+    fclose(file);
+    return error;
+}
+
+static int
+parse_config_text(const char *text, config_t *config) {
+    return parse_config_bytes(text, strlen(text), config);
+}
+
+static void
+init_minimal_valid_config(config_t *config) {
+    memset(config, 0, sizeof(*config));
+    strncpy(config->host, "127.0.0.1", sizeof(config->host) - 1);
+    config->port = 1883;
+    config->clean_session = 1;
+    config->max_inflight_requests = 20;
+    strncpy(config->client_id, "test-client", sizeof(config->client_id) - 1);
+    strncpy(
+        config->request_topic, "request", sizeof(config->request_topic) - 1);
+    strncpy(
+        config->response_topic, "response", sizeof(config->response_topic) - 1);
+}
+
+static int
+parse_serial_gateway_option(const char *option_name, const char *option_value) {
+    char text[512];
+    int written = snprintf(text,
+                           sizeof(text),
+                           "config serial_gateway\n"
+                           "    option id 'ttyusb0'\n"
+                           "    option device '/dev/ttyUSB0'\n"
+                           "    option %s '%s'\n",
+                           option_name,
+                           option_value);
+    if (written < 0 || (size_t)written >= sizeof(text)) {
+        return CONFIG_PARSER_ERROR;
+    }
+
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    int error = parse_config_text(text, &config);
+    config_free_lists(&config);
+    return error;
 }
 
 void
@@ -222,6 +287,8 @@ test_validate_config_without_rules(void) {
     strncpy(config.host, "127.0.0.1", sizeof(config.host) - 1);
     config.port = 1883;
     config.qos = 0;
+    config.clean_session = 1;
+    config.max_inflight_requests = 20;
     strncpy(config.client_id, "test-client", sizeof(config.client_id) - 1);
     strncpy(config.request_topic, "request", sizeof(config.request_topic) - 1);
     strncpy(
@@ -323,6 +390,8 @@ test_validate_config_tls_options(void) {
 
     strncpy(config.host, "127.0.0.1", sizeof(config.host) - 1);
     config.port = 1883;
+    config.clean_session = 1;
+    config.max_inflight_requests = 20;
     strncpy(config.client_id, "test-client", sizeof(config.client_id) - 1);
     strncpy(config.request_topic, "request", sizeof(config.request_topic) - 1);
     strncpy(
@@ -381,6 +450,187 @@ test_config_parses_request_limit(void) {
     CU_ASSERT_EQUAL(config.max_inflight_requests, 7);
     CU_ASSERT_EQUAL(config.reconnect_delay, 3);
     fclose(file);
+}
+
+void
+test_config_max_inflight_requests_bounds(void) {
+    const char *good_values[] = {"1", "7", "20", "256"};
+    for (size_t i = 0; i < sizeof(good_values) / sizeof(good_values[0]); i++) {
+        char text[128];
+        int written = snprintf(text,
+                               sizeof(text),
+                               "config mqtt\n"
+                               "\toption max_inflight_requests '%s'\n",
+                               good_values[i]);
+        CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(text));
+
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config), 0);
+        CU_ASSERT_EQUAL(config.max_inflight_requests,
+                        (uint16_t)strtoul(good_values[i], NULL, 10));
+        config_free_lists(&config);
+    }
+
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    config.max_inflight_requests = 20;
+    CU_ASSERT_EQUAL(
+        parse_config_text("config mqtt\n\toption port '1883'\n", &config), 0);
+    CU_ASSERT_EQUAL(config.max_inflight_requests, 20);
+    config_free_lists(&config);
+
+    const char *bad_values[] = {"0",
+                                "257",
+                                "65535",
+                                "65536",
+                                "07",
+                                "+7",
+                                "7x",
+                                "",
+                                " 7",
+                                "256oops",
+                                "00256"};
+    for (size_t i = 0; i < sizeof(bad_values) / sizeof(bad_values[0]); i++) {
+        char text[128];
+        int written = snprintf(text,
+                               sizeof(text),
+                               "config mqtt\n"
+                               "\toption max_inflight_requests '%s'\n",
+                               bad_values[i]);
+        CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(text));
+
+        memset(&config, 0, sizeof(config));
+        config.max_inflight_requests = 20;
+        CU_ASSERT_EQUAL(parse_config_text(text, &config), CONFIG_PARSER_ERROR);
+        CU_ASSERT_EQUAL(config.max_inflight_requests, 20);
+        config_free_lists(&config);
+    }
+}
+
+void
+test_config_rule_count_bound(void) {
+    const char rule_text[] = "config rule\n"
+                             "    option serial_id '*'\n"
+                             "    option slave_id '1'\n"
+                             "    option function '3'\n"
+                             "    option register_address '1'\n";
+
+    FILE *file = tmpfile();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
+    for (size_t i = 0; i < CONFIG_MAX_RULES; i++) {
+        fprintf(file, "%s", rule_text);
+    }
+    rewind(file);
+
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_OK);
+    size_t filter_count = 0;
+    for (filter_t *current = config.head; current != NULL;
+         current = current->next) {
+        filter_count++;
+    }
+    CU_ASSERT_EQUAL(filter_count, CONFIG_MAX_RULES);
+    config_free_lists(&config);
+    fclose(file);
+
+    file = tmpfile();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
+    for (size_t i = 0; i <= CONFIG_MAX_RULES; i++) {
+        fprintf(file, "%s", rule_text);
+    }
+    rewind(file);
+
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_ERROR);
+    filter_count = 0;
+    for (filter_t *current = config.head; current != NULL;
+         current = current->next) {
+        filter_count++;
+    }
+    CU_ASSERT_EQUAL(filter_count, CONFIG_MAX_RULES);
+    config_free_lists(&config);
+    fclose(file);
+}
+
+void
+test_config_serial_gateway_count_bound(void) {
+    FILE *file = tmpfile();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
+    for (size_t i = 0; i < CONFIG_MAX_SERIAL_GATEWAYS; i++) {
+        fprintf(file,
+                "config serial_gateway\n"
+                "    option id 'gw%u'\n"
+                "    option device '/dev/ttyUSB%u'\n",
+                (unsigned int)i,
+                (unsigned int)i);
+    }
+    rewind(file);
+
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_OK);
+    size_t gateway_count = 0;
+    for (serial_gateway_t *current = config.serial_head; current != NULL;
+         current = current->next) {
+        gateway_count++;
+    }
+    CU_ASSERT_EQUAL(gateway_count, CONFIG_MAX_SERIAL_GATEWAYS);
+    config_free_lists(&config);
+    fclose(file);
+
+    file = tmpfile();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
+    for (size_t i = 0; i <= CONFIG_MAX_SERIAL_GATEWAYS; i++) {
+        fprintf(file,
+                "config serial_gateway\n"
+                "    option id 'gw%u'\n"
+                "    option device '/dev/ttyUSB%u'\n",
+                (unsigned int)i,
+                (unsigned int)i);
+    }
+    rewind(file);
+
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_ERROR);
+    gateway_count = 0;
+    for (serial_gateway_t *current = config.serial_head; current != NULL;
+         current = current->next) {
+        gateway_count++;
+    }
+    CU_ASSERT_EQUAL(gateway_count, CONFIG_MAX_SERIAL_GATEWAYS);
+    config_free_lists(&config);
+    fclose(file);
+
+    serial_gateway_t extra;
+    memset(&extra, 0, sizeof(extra));
+    strcpy(extra.id, "overflow");
+    strcpy(extra.device, "/dev/ttyUSBoverflow");
+    extra.baudrate = 9600;
+    extra.parity = 'N';
+    extra.data_bits = 8;
+    extra.stop_bits = 1;
+    extra.slave_id = 1;
+    memset(&config, 0, sizeof(config));
+    for (size_t i = 0; i < CONFIG_MAX_SERIAL_GATEWAYS; i++) {
+        serial_gateway_t gateway;
+        memset(&gateway, 0, sizeof(gateway));
+        snprintf(gateway.id, sizeof(gateway.id), "gw%u", (unsigned int)i);
+        snprintf(gateway.device,
+                 sizeof(gateway.device),
+                 "/dev/ttyUSB%u",
+                 (unsigned int)i);
+        gateway.baudrate = 9600;
+        gateway.parity = 'N';
+        gateway.data_bits = 8;
+        gateway.stop_bits = 1;
+        gateway.slave_id = 1;
+        CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &gateway), 0);
+    }
+    CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &extra),
+                    CONFIG_PARSER_ERROR);
+    config_free_lists(&config);
 }
 
 void
@@ -463,6 +713,9 @@ test_config_rejects_oversized_values_and_ranges(void) {
     file = tmpfile();
     CU_ASSERT_PTR_NOT_NULL_FATAL(file);
     fprintf(file,
+            "config serial_gateway\n"
+            "\toption id 'ttyusb0'\n"
+            "\toption device '/dev/ttyUSB0'\n"
             "config rule\n"
             "\toption serial_id 'ttyusb0'\n"
             "\toption slave_id '1'\n"
@@ -479,12 +732,54 @@ test_config_rejects_oversized_values_and_ranges(void) {
 }
 
 void
+test_config_rejects_noncanonical_port_ranges(void) {
+    const char *noncanonical_ports[] = {"0502",
+                                        "+502",
+                                        " 502",
+                                        "502 ",
+                                        "502-0505",
+                                        "0502-505",
+                                        "502 - 505",
+                                        "502- 505",
+                                        "502 -505",
+                                        "502,+503",
+                                        "00-502",
+                                        "502-+505",
+                                        "0"};
+
+    for (size_t i = 0;
+         i < sizeof(noncanonical_ports) / sizeof(noncanonical_ports[0]);
+         i++) {
+        FILE *file = tmpfile();
+        CU_ASSERT_PTR_NOT_NULL_FATAL(file);
+        fprintf(file,
+                "config rule\n"
+                "\toption ip '::ffff:127.0.0.1/128'\n"
+                "\toption port '%s'\n"
+                "\toption slave_id '1'\n"
+                "\toption function '3'\n"
+                "\toption register_address '1'\n",
+                noncanonical_ports[i]);
+        rewind(file);
+
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(config_parse_file(file, &config),
+                        CONFIG_PARSER_ERROR_INVALID_PORT);
+        CU_ASSERT_PTR_NULL(config.head);
+        config_free_lists(&config);
+        fclose(file);
+    }
+}
+
+void
 test_config_rejects_invalid_or_incomplete_rules(void) {
     FILE *file = tmpfile();
     CU_ASSERT_PTR_NOT_NULL_FATAL(file);
     fprintf(file,
             "config rule\n"
             "\toption ip 'not_a_cidr'\n"
+            "\toption port '502'\n"
             "\toption slave_id '1'\n"
             "\toption function '3'\n"
             "\toption register_address '1'\n");
@@ -672,6 +967,7 @@ test_hostname_validation_and_storage(void) {
     fprintf(file,
             "config rule\n"
             "\toption ip '%s'\n"
+            "\toption port '502'\n"
             "\toption slave_id '1'\n"
             "\toption function '3'\n"
             "\toption register_address '1-10'\n",
@@ -777,6 +1073,197 @@ test_config_parse_serial_gateway(void) {
 
     config_free_lists(&config);
     fclose(file);
+}
+
+void
+test_config_serial_gateway_parity_exact_values(void) {
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("parity", "none"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("parity", "even"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("parity", "odd"), 0);
+
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("parity", "N"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("parity", "E"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("parity", "O"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("parity", "evenx"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("parity", "nonsense"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("parity", "oddity"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("parity", "Even"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("parity", ""),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+
+    const char parity_config[] = "config serial_gateway\n"
+                                 "    option id 'ttyusb0'\n"
+                                 "    option device '/dev/ttyUSB0'\n"
+                                 "    option parity 'none'\n"
+                                 "config serial_gateway\n"
+                                 "    option id 'ttyusb1'\n"
+                                 "    option device '/dev/ttyUSB1'\n"
+                                 "    option parity 'odd'\n";
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(parity_config, &config), 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.serial_head);
+    CU_ASSERT_EQUAL(config.serial_head->parity, 'N');
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.serial_head->next);
+    CU_ASSERT_EQUAL(config.serial_head->next->parity, 'O');
+    config_free_lists(&config);
+}
+
+void
+test_config_serial_gateway_id_charset(void) {
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "ttyUSB0"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "bus_1-a.b"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "A"), 0);
+
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", ""),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "tty usb0"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "tty:usb0"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "tty\tusb0"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "tty\x01usb0"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "tty/usb0"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "tty*"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "tty@0"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+
+    char valid_max_id[64];
+    memset(valid_max_id, 'a', sizeof(valid_max_id) - 1);
+    valid_max_id[sizeof(valid_max_id) - 1] = '\0';
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", valid_max_id), 0);
+
+    char oversized_id[65];
+    memset(oversized_id, 'a', sizeof(oversized_id) - 1);
+    oversized_id[sizeof(oversized_id) - 1] = '\0';
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("id", oversized_id),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+
+    const char invalid_rule_serial[] = "config rule\n"
+                                       "    option serial_id 'tty:usb0'\n"
+                                       "    option slave_id '1'\n"
+                                       "    option function '3'\n"
+                                       "    option register_address '1-10'\n";
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(invalid_rule_serial, &config),
+                    CONFIG_PARSER_ERROR);
+    config_free_lists(&config);
+
+    const char wildcard_rule_serial[] = "config rule\n"
+                                        "    option serial_id '*'\n"
+                                        "    option slave_id '1'\n"
+                                        "    option function '3'\n"
+                                        "    option register_address '1-10'\n";
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(wildcard_rule_serial, &config), 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    CU_ASSERT_STRING_EQUAL(config.head->serial_id, "*");
+    config_free_lists(&config);
+}
+
+void
+test_config_serial_gateway_baudrate_bounds(void) {
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "300"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "9600"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "115200"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "4000000"), 0);
+
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "0"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "1"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "299"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "4000001"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "2147483647"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "-9600"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "9600x"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", ""),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+}
+
+void
+test_config_serial_gateway_line_settings(void) {
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("data_bits", "5"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("data_bits", "6"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("data_bits", "7"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("data_bits", "8"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("data_bits", "4"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("data_bits", "9"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("stop_bits", "1"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("stop_bits", "2"), 0);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("stop_bits", "0"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("stop_bits", "3"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+
+    serial_gateway_t gateway;
+    memset(&gateway, 0, sizeof(gateway));
+    strcpy(gateway.id, "ttyusb0");
+    strcpy(gateway.device, "/dev/ttyUSB0");
+    gateway.baudrate = 9600;
+    gateway.parity = 'N';
+    gateway.data_bits = 8;
+    gateway.stop_bits = 1;
+
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &gateway), 0);
+    config_free_lists(&config);
+
+    strcpy(gateway.id, "bad:id");
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &gateway),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    strcpy(gateway.id, "ttyusb0");
+
+    gateway.baudrate = 299;
+    CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &gateway),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    gateway.baudrate = 4000001;
+    CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &gateway),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    gateway.baudrate = 9600;
+
+    gateway.parity = 'X';
+    CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &gateway),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    gateway.parity = 'N';
+
+    gateway.data_bits = 4;
+    CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &gateway),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    gateway.data_bits = 9;
+    CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &gateway),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    gateway.data_bits = 8;
+
+    gateway.stop_bits = 0;
+    CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &gateway),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    gateway.stop_bits = 3;
+    CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &gateway),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    config_free_lists(&config);
 }
 
 void
@@ -966,4 +1453,1214 @@ test_trim_functions(void) {
     strcpy(str_copy, str5);
     result = trim(str_copy, strlen(str_copy));
     CU_ASSERT_STRING_EQUAL(result, expected5);
+}
+
+void
+test_config_rejects_ambiguous_mapped_cidr(void) {
+    const char *ambiguous[] = {
+        "::ffff:10.0.0.1/24", "::ffff:10.0.0.1/95", "::ffff:10.0.0.1/0"};
+    for (size_t i = 0; i < sizeof(ambiguous) / sizeof(ambiguous[0]); i++) {
+        char text[512];
+        snprintf(text,
+                 sizeof(text),
+                 "config rule\n"
+                 "    option ip '%s'\n"
+                 "    option port '502'\n"
+                 "    option slave_id '1'\n"
+                 "    option function '3'\n"
+                 "    option register_address '1'\n",
+                 ambiguous[i]);
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config),
+                        CONFIG_PARSER_ERROR_AMBIGUOUS_MAPPED_CIDR);
+        CU_ASSERT_PTR_NULL(config.head);
+        config_free_lists(&config);
+    }
+
+    const char valid_mapped[] = "config rule\n"
+                                "    option ip '::ffff:10.0.0.1/96'\n"
+                                "    option port '502'\n"
+                                "    option slave_id '1'\n"
+                                "    option function '3'\n"
+                                "    option register_address '1'\n";
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(valid_mapped, &config), 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    CU_ASSERT_TRUE(config.head->has_ip_range);
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_IPV4;
+    strncpy(request.ip, "203.0.113.9", sizeof(request.ip) - 1);
+    strncpy(request.port, "502", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 1;
+    request.register_count = 1;
+    CU_ASSERT_EQUAL(filter_match(config.head, &request), 0);
+    config_free_lists(&config);
+
+    const char non_mapped_ipv6[] = "config rule\n"
+                                   "    option ip '2001:db8::1/24'\n"
+                                   "    option port '502'\n"
+                                   "    option slave_id '1'\n"
+                                   "    option function '3'\n"
+                                   "    option register_address '1'\n";
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(non_mapped_ipv6, &config), 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    config_free_lists(&config);
+}
+
+void
+test_config_accepts_ipv4_cidr_syntax(void) {
+    const char valid_ipv4_cidr[] = "config rule\n"
+                                   "    option ip '10.0.0.1/24'\n"
+                                   "    option port '502'\n"
+                                   "    option slave_id '1'\n"
+                                   "    option function '3'\n"
+                                   "    option register_address '1'\n";
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(valid_ipv4_cidr, &config), 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    CU_ASSERT_TRUE(config.head->has_ip_range);
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_IPV4;
+    strncpy(request.ip, "10.0.0.55", sizeof(request.ip) - 1);
+    strncpy(request.port, "502", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 1;
+    request.register_count = 1;
+    CU_ASSERT_EQUAL(filter_match(config.head, &request), 0);
+
+    memset(request.ip, 0, sizeof(request.ip));
+    strncpy(request.ip, "10.0.1.1", sizeof(request.ip) - 1);
+    CU_ASSERT_EQUAL(filter_match(config.head, &request), -1);
+
+    memset(request.ip, 0, sizeof(request.ip));
+    request.ip_type = IP_TYPE_IPV6;
+    strncpy(request.ip, "::ffff:10.0.0.55", sizeof(request.ip) - 1);
+    CU_ASSERT_EQUAL(filter_match(config.head, &request), 0);
+    config_free_lists(&config);
+
+    const char bad_ipv4_prefix[] = "config rule\n"
+                                   "    option ip '10.0.0.1/33'\n"
+                                   "    option port '502'\n"
+                                   "    option slave_id '1'\n"
+                                   "    option function '3'\n"
+                                   "    option register_address '1'\n";
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(bad_ipv4_prefix, &config),
+                    CONFIG_PARSER_ERROR_INVALID_IP);
+    CU_ASSERT_PTR_NULL(config.head);
+    config_free_lists(&config);
+}
+
+void
+test_config_requires_tcp_port(void) {
+    const char missing_port[] = "config rule\n"
+                                "    option ip '::ffff:127.0.0.1/128'\n"
+                                "    option slave_id '1'\n"
+                                "    option function '3'\n"
+                                "    option register_address '1'\n";
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(missing_port, &config),
+                    CONFIG_PARSER_ERROR_INVALID_PORT);
+    CU_ASSERT_PTR_NULL(config.head);
+    config_free_lists(&config);
+
+    const char serial_without_port[] = "config serial_gateway\n"
+                                       "    option id 'ttyusb0'\n"
+                                       "    option device '/dev/ttyUSB0'\n"
+                                       "config rule\n"
+                                       "    option serial_id 'ttyusb0'\n"
+                                       "    option slave_id '1'\n"
+                                       "    option function '3'\n"
+                                       "    option register_address '1'\n";
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(serial_without_port, &config), 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    CU_ASSERT_EQUAL(config.head->applies_serial, 1);
+    CU_ASSERT_EQUAL(config.head->has_port_range, 0);
+    config_free_lists(&config);
+}
+
+void
+test_config_rejects_numeric_hostname_rules(void) {
+    CU_ASSERT_FALSE(is_valid_hostname("192.168.1.55"));
+    CU_ASSERT_FALSE(is_valid_hostname("999.999.999.999"));
+    CU_ASSERT_FALSE(is_valid_hostname("12345"));
+    CU_ASSERT_TRUE(is_valid_hostname("localhost"));
+    CU_ASSERT_TRUE(is_valid_hostname("123.example.com"));
+    CU_ASSERT_TRUE(is_valid_hostname("host-1.example.com"));
+
+    const char *bad_hosts[] = {"192.168.1.55", "999.999.999.999", "10.0.0.1"};
+    for (size_t i = 0; i < sizeof(bad_hosts) / sizeof(bad_hosts[0]); i++) {
+        char text[512];
+        snprintf(text,
+                 sizeof(text),
+                 "config rule\n"
+                 "    option ip '%s'\n"
+                 "    option port '502'\n"
+                 "    option slave_id '1'\n"
+                 "    option function '3'\n"
+                 "    option register_address '1'\n",
+                 bad_hosts[i]);
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config),
+                        CONFIG_PARSER_ERROR_INVALID_IP);
+        CU_ASSERT_PTR_NULL(config.head);
+        config_free_lists(&config);
+    }
+
+    config_t config;
+    init_minimal_valid_config(&config);
+    strncpy(config.host, "192.168.1.55", sizeof(config.host) - 1);
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    strncpy(config.host, "999.999.999.999", sizeof(config.host) - 1);
+    CU_ASSERT_EQUAL(validate_config(&config), -3);
+}
+
+void
+test_config_rejects_duplicate_serial_gateway_ids(void) {
+    const char duplicate_ids[] = "config serial_gateway\n"
+                                 "    option id 'ttyusb0'\n"
+                                 "    option device '/dev/ttyUSB0'\n"
+                                 "config serial_gateway\n"
+                                 "    option id 'ttyusb0'\n"
+                                 "    option device '/dev/ttyUSB1'\n";
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(duplicate_ids, &config),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    config_free_lists(&config);
+
+    const char distinct_ids[] = "config serial_gateway\n"
+                                "    option id 'ttyusb0'\n"
+                                "    option device '/dev/ttyUSB0'\n"
+                                "config serial_gateway\n"
+                                "    option id 'ttyusb1'\n"
+                                "    option device '/dev/ttyUSB1'\n";
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(distinct_ids, &config), 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.serial_head);
+    CU_ASSERT_PTR_NOT_NULL(config.serial_head->next);
+    config_free_lists(&config);
+
+    serial_gateway_t gateway;
+    memset(&gateway, 0, sizeof(gateway));
+    strcpy(gateway.id, "ttyusb0");
+    strcpy(gateway.device, "/dev/ttyUSB0");
+    gateway.baudrate = 9600;
+    gateway.parity = 'N';
+    gateway.data_bits = 8;
+    gateway.stop_bits = 1;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &gateway), 0);
+    CU_ASSERT_EQUAL(handle_serial_gateway_row(&config, &gateway),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    config_free_lists(&config);
+
+    init_minimal_valid_config(&config);
+    serial_gateway_t first_gateway;
+    serial_gateway_t second_gateway;
+    memset(&first_gateway, 0, sizeof(first_gateway));
+    memset(&second_gateway, 0, sizeof(second_gateway));
+    strcpy(first_gateway.id, "dup");
+    strcpy(second_gateway.id, "dup");
+    first_gateway.next = &second_gateway;
+    config.serial_head = &first_gateway;
+    CU_ASSERT_EQUAL(validate_config(&config), -13);
+}
+
+void
+test_config_validates_serial_rule_references(void) {
+    const char unknown_reference[] = "config rule\n"
+                                     "    option serial_id 'missing'\n"
+                                     "    option slave_id '1'\n"
+                                     "    option function '3'\n"
+                                     "    option register_address '1-10'\n";
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(unknown_reference, &config),
+                    CONFIG_PARSER_ERROR_UNKNOWN_SERIAL_GATEWAY);
+    config_free_lists(&config);
+
+    const char wildcard_reference[] = "config rule\n"
+                                      "    option serial_id '*'\n"
+                                      "    option slave_id '1'\n"
+                                      "    option function '3'\n"
+                                      "    option register_address '1-10'\n";
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(wildcard_reference, &config), 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    CU_ASSERT_STRING_EQUAL(config.head->serial_id, "*");
+    config_free_lists(&config);
+
+    const char rule_before_gateway[] = "config rule\n"
+                                       "    option serial_id 'ttyusb0'\n"
+                                       "    option slave_id '1'\n"
+                                       "    option function '3'\n"
+                                       "    option register_address '1-10'\n"
+                                       "config serial_gateway\n"
+                                       "    option id 'ttyusb0'\n"
+                                       "    option device '/dev/ttyUSB0'\n";
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(rule_before_gateway, &config), 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.serial_head);
+    config_free_lists(&config);
+
+    const char rule_after_gateway[] = "config serial_gateway\n"
+                                      "    option id 'ttyusb0'\n"
+                                      "    option device '/dev/ttyUSB0'\n"
+                                      "config rule\n"
+                                      "    option serial_id 'ttyusb0'\n"
+                                      "    option slave_id '1'\n"
+                                      "    option function '3'\n"
+                                      "    option register_address '1-10'\n";
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(rule_after_gateway, &config), 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    config_free_lists(&config);
+
+    init_minimal_valid_config(&config);
+    filter_t *unknown_filter = filter_new();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(unknown_filter);
+    unknown_filter->applies_serial = 1;
+    unknown_filter->slave_id = 1;
+    unknown_filter->function_code = 3;
+    unknown_filter->register_address_min = 1;
+    unknown_filter->register_address_max = 10;
+    strcpy(unknown_filter->serial_id, "missing");
+    config.head = unknown_filter;
+    CU_ASSERT_EQUAL(validate_config(&config), -12);
+    strcpy(unknown_filter->serial_id, "*");
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    filter_free(&config.head);
+}
+
+void
+test_config_rejects_embedded_nul_bytes(void) {
+    const char middle_nul[] = "config mqtt\n"
+                              "\toption host 'local\0host'\n"
+                              "\toption port '1883'\n";
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(
+        parse_config_bytes(middle_nul, sizeof(middle_nul) - 1, &config),
+        CONFIG_PARSER_ERROR);
+    CU_ASSERT_EQUAL(config.host[0], '\0');
+    config_free_lists(&config);
+
+    const char final_nul[] = "config mqtt\n"
+                             "\toption host 'localhost'\0hidden";
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(
+        parse_config_bytes(final_nul, sizeof(final_nul) - 1, &config),
+        CONFIG_PARSER_ERROR);
+    CU_ASSERT_EQUAL(config.host[0], '\0');
+    config_free_lists(&config);
+
+    const char final_nul_with_newline[] = "config mqtt\n"
+                                          "\toption host 'localhost'\0hidden\n";
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_bytes(final_nul_with_newline,
+                                       sizeof(final_nul_with_newline) - 1,
+                                       &config),
+                    CONFIG_PARSER_ERROR);
+    config_free_lists(&config);
+
+    char oversized[MAX_LINE_LEN + 8];
+    memset(oversized, 'a', sizeof(oversized) - 1);
+    oversized[sizeof(oversized) - 1] = '\0';
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(
+        parse_config_bytes(oversized, sizeof(oversized) - 1, &config),
+        CONFIG_PARSER_ERROR);
+    config_free_lists(&config);
+}
+
+void
+test_config_canonical_numeric_options(void) {
+    range_u32_t list[MAX_RANGES];
+    memset(list, 0, sizeof(list));
+    CU_ASSERT_EQUAL(parse_option_range("0", list), 0);
+    CU_ASSERT_EQUAL(list[0].min, 0);
+    CU_ASSERT_EQUAL(list[0].max, 0);
+
+    const char *bad_numbers[] = {"01", "+1", "1a"};
+    for (size_t i = 0; i < sizeof(bad_numbers) / sizeof(bad_numbers[0]); i++) {
+        CU_ASSERT_EQUAL(parse_option_range((char *)bad_numbers[i], list),
+                        PARSE_RANGE_ERROR_INVALID_NUMBER);
+    }
+    CU_ASSERT_EQUAL(parse_option_range(" 1", list),
+                    PARSE_RANGE_ERROR_INVALID_RANGE);
+    CU_ASSERT_EQUAL(parse_option_range("1 ", list),
+                    PARSE_RANGE_ERROR_INVALID_RANGE);
+    CU_ASSERT_EQUAL(parse_option_range("-1", list),
+                    PARSE_RANGE_ERROR_INVALID_RANGE);
+    CU_ASSERT_EQUAL(parse_option_range("01-2", list),
+                    PARSE_RANGE_ERROR_INVALID_RANGE);
+    CU_ASSERT_EQUAL(parse_option_range("1-02", list),
+                    PARSE_RANGE_ERROR_INVALID_RANGE);
+    CU_ASSERT_EQUAL(parse_option_range("+1-2", list),
+                    PARSE_RANGE_ERROR_INVALID_RANGE);
+    CU_ASSERT_EQUAL(parse_option_range("1 - 2", list),
+                    PARSE_RANGE_ERROR_INVALID_RANGE);
+    CU_ASSERT_EQUAL(parse_option_range("1- 2", list),
+                    PARSE_RANGE_ERROR_INVALID_RANGE);
+    CU_ASSERT_EQUAL(parse_option_range("1 -2", list),
+                    PARSE_RANGE_ERROR_INVALID_RANGE);
+    CU_ASSERT_EQUAL(parse_option_range("1, 2", list), 0);
+    CU_ASSERT_EQUAL(parse_option_range(" 1,2", list),
+                    PARSE_RANGE_ERROR_INVALID_RANGE);
+
+    const char *end = NULL;
+    errno = 0;
+    CU_ASSERT_EQUAL(strto_uint32("0", &end, 10), 0);
+    CU_ASSERT_EQUAL(errno, 0);
+    errno = 0;
+    CU_ASSERT_EQUAL(strto_uint32("01", &end, 10), UINT32_MAX);
+    CU_ASSERT_EQUAL(errno, EINVAL);
+    errno = 0;
+    CU_ASSERT_EQUAL(strto_uint32("+1", &end, 10), UINT32_MAX);
+    CU_ASSERT_EQUAL(errno, EINVAL);
+    errno = 0;
+    CU_ASSERT_EQUAL(strto_uint32(" 1", &end, 10), UINT32_MAX);
+    CU_ASSERT_EQUAL(errno, EINVAL);
+    errno = 0;
+    CU_ASSERT_EQUAL(strto_uint32("4294967296", &end, 10), UINT32_MAX);
+    CU_ASSERT_EQUAL(errno, ERANGE);
+
+    const char *bad_mqtt_ports[] = {"+1883", "01883", " 1883"};
+    for (size_t i = 0; i < sizeof(bad_mqtt_ports) / sizeof(bad_mqtt_ports[0]);
+         i++) {
+        char text[256];
+        snprintf(text,
+                 sizeof(text),
+                 "config mqtt\n"
+                 "\toption port '%s'\n",
+                 bad_mqtt_ports[i]);
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config),
+                        CONFIG_PARSER_ERROR_INVALID_PORT);
+        config_free_lists(&config);
+    }
+
+    const char *bad_slave_ids[] = {"+1", "01", " 1"};
+    for (size_t i = 0; i < sizeof(bad_slave_ids) / sizeof(bad_slave_ids[0]);
+         i++) {
+        char text[512];
+        snprintf(text,
+                 sizeof(text),
+                 "config rule\n"
+                 "    option ip '::ffff:127.0.0.1/128'\n"
+                 "    option port '502'\n"
+                 "    option slave_id '%s'\n"
+                 "    option function '3'\n"
+                 "    option register_address '1'\n",
+                 bad_slave_ids[i]);
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config),
+                        CONFIG_PARSER_ERROR_INVALID_SLAVE_ID);
+        config_free_lists(&config);
+    }
+
+    const char bad_function[] = "config rule\n"
+                                "    option ip '::ffff:127.0.0.1/128'\n"
+                                "    option port '502'\n"
+                                "    option slave_id '1'\n"
+                                "    option function '03'\n"
+                                "    option register_address '1'\n";
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(bad_function, &config),
+                    CONFIG_PARSER_ERROR_INVALID_FUNCTION_CODE);
+    config_free_lists(&config);
+
+    const char bad_register[] = "config rule\n"
+                                "    option ip '::ffff:127.0.0.1/128'\n"
+                                "    option port '502'\n"
+                                "    option slave_id '1'\n"
+                                "    option function '3'\n"
+                                "    option register_address '01'\n";
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(bad_register, &config),
+                    CONFIG_PARSER_ERROR_INVALID_REGISTER_ADDRESS);
+    config_free_lists(&config);
+
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "+9600"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+    CU_ASSERT_EQUAL(parse_serial_gateway_option("baudrate", "09600"),
+                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+
+    const char *bad_keepalives[] = {"060", "+60", " 60"};
+    for (size_t i = 0; i < sizeof(bad_keepalives) / sizeof(bad_keepalives[0]);
+         i++) {
+        char text[256];
+        snprintf(text,
+                 sizeof(text),
+                 "config mqtt\n"
+                 "\toption keepalive '%s'\n",
+                 bad_keepalives[i]);
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config), CONFIG_PARSER_ERROR);
+        config_free_lists(&config);
+    }
+
+    const char bad_inflight[] = "config mqtt\n"
+                                "\toption max_inflight_requests '07'\n";
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(bad_inflight, &config),
+                    CONFIG_PARSER_ERROR);
+    config_free_lists(&config);
+}
+
+void
+test_config_rejects_mapped_overlap_cidrs(void) {
+    const char *overlapping[] = {
+        "::/64", "::/0", "::/80", "::ff80:0:0/81", "::fffe:0:0/95"};
+    for (size_t i = 0; i < sizeof(overlapping) / sizeof(overlapping[0]); i++) {
+        char text[512];
+        snprintf(text,
+                 sizeof(text),
+                 "config rule\n"
+                 "    option ip '%s'\n"
+                 "    option port '502'\n"
+                 "    option slave_id '1'\n"
+                 "    option function '3'\n"
+                 "    option register_address '1'\n",
+                 overlapping[i]);
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config),
+                        CONFIG_PARSER_ERROR_AMBIGUOUS_MAPPED_CIDR);
+        CU_ASSERT_PTR_NULL(config.head);
+        config_free_lists(&config);
+    }
+
+    const char *allowed[] = {"fe80::/64", "::1/128", "2001:db8::/64"};
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
+        char text[512];
+        snprintf(text,
+                 sizeof(text),
+                 "config rule\n"
+                 "    option ip '%s'\n"
+                 "    option port '502'\n"
+                 "    option slave_id '1'\n"
+                 "    option function '3'\n"
+                 "    option register_address '1'\n",
+                 allowed[i]);
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config), 0);
+        CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+        CU_ASSERT_TRUE(config.head->has_ip_range);
+
+        request_t request;
+        memset(&request, 0, sizeof(request));
+        request.format = 0;
+        request.ip_type = IP_TYPE_IPV4;
+        strncpy(request.ip, "192.168.1.42", sizeof(request.ip) - 1);
+        strncpy(request.port, "502", sizeof(request.port) - 1);
+        request.slave_id = 1;
+        request.function = 3;
+        request.register_addr = 1;
+        request.register_count = 1;
+        CU_ASSERT_EQUAL(filter_match(config.head, &request), -1);
+        config_free_lists(&config);
+    }
+
+    const char link_local_rule[] = "config rule\n"
+                                   "    option ip 'fe80::/64'\n"
+                                   "    option port '502'\n"
+                                   "    option slave_id '1'\n"
+                                   "    option function '3'\n"
+                                   "    option register_address '1'\n";
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(link_local_rule, &config), 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_IPV6;
+    strncpy(request.ip, "fe80::1234", sizeof(request.ip) - 1);
+    strncpy(request.port, "502", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 1;
+    request.register_count = 1;
+    CU_ASSERT_EQUAL(filter_match(config.head, &request), 0);
+    config_free_lists(&config);
+}
+
+void
+test_config_keepalive_bounds(void) {
+    const char *bad_keepalives[] = {"1", "2", "3", "4"};
+    for (size_t i = 0; i < sizeof(bad_keepalives) / sizeof(bad_keepalives[0]);
+         i++) {
+        char text[256];
+        snprintf(text,
+                 sizeof(text),
+                 "config mqtt\n"
+                 "\toption keepalive '%s'\n",
+                 bad_keepalives[i]);
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config), CONFIG_PARSER_ERROR);
+        config_free_lists(&config);
+    }
+
+    const char *good_keepalives[] = {"0", "5", "65535"};
+    for (size_t i = 0; i < sizeof(good_keepalives) / sizeof(good_keepalives[0]);
+         i++) {
+        char text[256];
+        snprintf(text,
+                 sizeof(text),
+                 "config mqtt\n"
+                 "\toption keepalive '%s'\n",
+                 good_keepalives[i]);
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config), 0);
+        CU_ASSERT_EQUAL(config.keepalive,
+                        (uint16_t)strtoul(good_keepalives[i], NULL, 10));
+        config_free_lists(&config);
+    }
+
+    const char overflow_keepalive[] = "config mqtt\n"
+                                      "\toption keepalive '65536'\n";
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(overflow_keepalive, &config),
+                    CONFIG_PARSER_ERROR);
+    config_free_lists(&config);
+
+    init_minimal_valid_config(&config);
+    for (uint16_t keepalive = 1; keepalive <= 4; keepalive++) {
+        config.keepalive = keepalive;
+        CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    }
+    config.keepalive = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    config.keepalive = 5;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    config.keepalive = 65535;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    config.keepalive = 1;
+    CU_ASSERT_EQUAL(validate_config(&config), -14);
+}
+
+void
+test_config_rejects_overlong_line_bounded(void) {
+    const size_t payload_length = 128U * 1024U;
+    char *payload = malloc(payload_length + 1);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(payload);
+    memset(payload, 'a', payload_length);
+    payload[payload_length] = '\0';
+
+    const char prefix[] = "config mqtt\n\toption host '";
+    const char suffix[] = "'\n";
+    size_t total = sizeof(prefix) - 1 + payload_length + sizeof(suffix) - 1 + 1;
+    char *input = malloc(total);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(input);
+    int written = snprintf(input, total, "%s%s%s", prefix, payload, suffix);
+    CU_ASSERT_TRUE(written > 0 && (size_t)written < total);
+
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(input, &config), CONFIG_PARSER_ERROR);
+    CU_ASSERT_EQUAL(config.host[0], '\0');
+    config_free_lists(&config);
+    free(input);
+
+    const char comment_prefix[] = "config mqtt\n\toption host 'localhost'\n#";
+    total = sizeof(comment_prefix) - 1 + payload_length + 2;
+    input = malloc(total);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(input);
+    written = snprintf(input, total, "%s%s\n", comment_prefix, payload);
+    CU_ASSERT_TRUE(written > 0 && (size_t)written < total);
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text(input, &config), CONFIG_PARSER_ERROR);
+    CU_ASSERT_STRING_EQUAL(config.host, "localhost");
+    config_free_lists(&config);
+    free(input);
+    free(payload);
+
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(
+        parse_config_text("config mqtt\n\toption host 'localhost'", &config),
+        0);
+    CU_ASSERT_STRING_EQUAL(config.host, "localhost");
+    config_free_lists(&config);
+
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(
+        parse_config_text("config mqtt\r\n\toption host 'localhost'\r\n",
+                          &config),
+        0);
+    CU_ASSERT_STRING_EQUAL(config.host, "localhost");
+    config_free_lists(&config);
+}
+
+static void
+init_valid_serial_gateway(serial_gateway_t *gateway) {
+    memset(gateway, 0, sizeof(*gateway));
+    strcpy(gateway->id, "ttyusb0");
+    strcpy(gateway->device, "/dev/ttyUSB0");
+    gateway->baudrate = 9600;
+    gateway->parity = 'N';
+    gateway->data_bits = 8;
+    gateway->stop_bits = 1;
+    gateway->slave_id = 1;
+}
+
+void
+test_validate_config_serial_gateway_fields(void) {
+    config_t config;
+    init_minimal_valid_config(&config);
+    serial_gateway_t gateway;
+    init_valid_serial_gateway(&gateway);
+    config.serial_head = &gateway;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    gateway.id[0] = '\0';
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    strcpy(gateway.id, "bad:id");
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    memset(gateway.id, 'a', sizeof(gateway.id));
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    strcpy(gateway.id, "ttyusb0");
+
+    gateway.device[0] = '\0';
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    memset(gateway.device, 'd', sizeof(gateway.device));
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    strcpy(gateway.device, "/dev/ttyUSB0");
+
+    gateway.baudrate = 299;
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    gateway.baudrate = 4000001;
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    gateway.baudrate = 9600;
+
+    gateway.parity = 'X';
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    gateway.parity = 'N';
+
+    gateway.data_bits = 4;
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    gateway.data_bits = 9;
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    gateway.data_bits = 8;
+
+    gateway.stop_bits = 0;
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    gateway.stop_bits = 3;
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    gateway.stop_bits = 1;
+
+    gateway.slave_id = 248;
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    gateway.slave_id = 1;
+
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    config.serial_head = NULL;
+}
+
+void
+test_config_programmatic_rule_validation(void) {
+    config_t config;
+    memset(&config, 0, sizeof(config));
+
+    rule_t rule;
+    memset(&rule, 0, sizeof(rule));
+    strcpy(rule.ip, "::ffff:127.0.0.1/128");
+    rule.port[0].initialized = 1;
+    rule.port[0].min = 502;
+    rule.port[0].max = 502;
+    rule.slave_id = 1;
+    rule.function = 3;
+    rule.register_addr[0].initialized = 1;
+    rule.register_addr[0].min = 1;
+    rule.register_addr[0].max = 1;
+    CU_ASSERT_EQUAL(handle_filter_row(&config, &rule), 0);
+    filter_free(&config.head);
+
+    memset(&rule, 0, sizeof(rule));
+    strcpy(rule.serial_id, "bad:id");
+    rule.slave_id = 1;
+    rule.function = 3;
+    rule.register_addr[0].initialized = 1;
+    rule.register_addr[0].min = 1;
+    rule.register_addr[0].max = 1;
+    CU_ASSERT_EQUAL(handle_filter_row(&config, &rule), CONFIG_PARSER_ERROR);
+    CU_ASSERT_PTR_NULL(config.head);
+
+    memset(&rule, 0, sizeof(rule));
+    strcpy(rule.serial_id, "*");
+    rule.slave_id = 1;
+    rule.function = 3;
+    rule.register_addr[0].initialized = 1;
+    rule.register_addr[0].min = 1;
+    rule.register_addr[0].max = 1;
+    CU_ASSERT_EQUAL(handle_filter_row(&config, &rule), 0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    CU_ASSERT_EQUAL(config.head->applies_serial, 1);
+    CU_ASSERT_STRING_EQUAL(config.head->serial_id, "*");
+    filter_free(&config.head);
+
+    memset(&rule, 0, sizeof(rule));
+    strcpy(rule.ip, "::ffff:127.0.0.1/128");
+    rule.port[0].initialized = 1;
+    rule.port[0].min = 502;
+    rule.port[0].max = 502;
+    rule.slave_id = 248;
+    rule.function = 3;
+    rule.register_addr[0].initialized = 1;
+    rule.register_addr[0].min = 1;
+    rule.register_addr[0].max = 1;
+    CU_ASSERT_EQUAL(handle_filter_row(&config, &rule),
+                    CONFIG_PARSER_ERROR_INVALID_SLAVE_ID);
+    CU_ASSERT_PTR_NULL(config.head);
+
+    rule.slave_id = 1;
+    strcpy(rule.serial_id, "ttyusb0");
+    CU_ASSERT_EQUAL(handle_filter_row(&config, &rule), CONFIG_PARSER_ERROR);
+    CU_ASSERT_PTR_NULL(config.head);
+
+    memset(&rule.serial_id, 0, sizeof(rule.serial_id));
+    memset(rule.ip, 'i', sizeof(rule.ip));
+    CU_ASSERT_EQUAL(handle_filter_row(&config, &rule),
+                    CONFIG_PARSER_ERROR_INVALID_IP);
+    CU_ASSERT_PTR_NULL(config.head);
+}
+
+void
+test_validate_config_filter_selectors(void) {
+    config_t config;
+    init_minimal_valid_config(&config);
+
+    filter_t *filter = filter_new();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(filter);
+    config.head = filter;
+    filter->applies_serial = 1;
+    filter->slave_id = 1;
+    filter->function_code = 3;
+    filter->register_address_min = 1;
+    filter->register_address_max = 10;
+
+    strcpy(filter->serial_id, "");
+    CU_ASSERT_EQUAL(validate_config(&config), -12);
+    strcpy(filter->serial_id, "bad:id");
+    CU_ASSERT_EQUAL(validate_config(&config), -12);
+    strcpy(filter->serial_id, "missing");
+    CU_ASSERT_EQUAL(validate_config(&config), -12);
+    strcpy(filter->serial_id, "*");
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    serial_gateway_t gateway;
+    init_valid_serial_gateway(&gateway);
+    config.serial_head = &gateway;
+    strcpy(filter->serial_id, "ttyusb0");
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    filter_free(&config.head);
+    config.serial_head = NULL;
+
+    filter = filter_new();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(filter);
+    config.head = filter;
+    filter->applies_tcp = 1;
+    filter->has_port_range = 1;
+    filter->port_min = 502;
+    filter->port_max = 502;
+    filter->slave_id = 1;
+    filter->function_code = 3;
+    filter->register_address_min = 1;
+    filter->register_address_max = 10;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+
+    filter->has_ip_range = 1;
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:192.168.1.0/120", &filter->iprange),
+                    0);
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    filter->has_hostname = 1;
+    strcpy(filter->hostname, "example.com");
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->has_hostname = 0;
+
+    filter->has_port_range = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->has_port_range = 1;
+    filter->port_min = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->port_min = 502;
+    filter->port_max = 501;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->port_max = 65535;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    filter->has_ip_range = 0;
+    filter->has_hostname = 1;
+    filter->hostname[0] = '\0';
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    strcpy(filter->hostname, "bad host");
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    strcpy(filter->hostname, "example.com");
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    filter_free(&config.head);
+
+    config.head = NULL;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+}
+
+void
+test_config_max_request_timeout_default_and_bounds(void) {
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(
+        parse_config_text("config mqtt\n\toption host 'localhost'\n", &config),
+        0);
+    CU_ASSERT_EQUAL(config.max_request_timeout, 60);
+    config_free_lists(&config);
+
+    config_t preserved;
+    memset(&preserved, 0, sizeof(preserved));
+    preserved.max_request_timeout = 42;
+    CU_ASSERT_EQUAL(parse_config_text(
+                        "config mqtt\n\toption host 'localhost'\n", &preserved),
+                    0);
+    CU_ASSERT_EQUAL(preserved.max_request_timeout, 42);
+    config_free_lists(&preserved);
+
+    const char *good_values[] = {"1", "60", "999"};
+    for (size_t i = 0; i < sizeof(good_values) / sizeof(good_values[0]); i++) {
+        char text[160];
+        int written = snprintf(text,
+                               sizeof(text),
+                               "config mqtt\n"
+                               "\toption max_request_timeout '%s'\n",
+                               good_values[i]);
+        CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(text));
+
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config), 0);
+        CU_ASSERT_EQUAL(config.max_request_timeout,
+                        (uint16_t)strtoul(good_values[i], NULL, 10));
+        config_free_lists(&config);
+    }
+
+    const char *bad_values[] = {"0",
+                                "1000",
+                                "65535",
+                                "65536",
+                                "060",
+                                "+60",
+                                " 60",
+                                "60 ",
+                                "60x",
+                                "",
+                                "00000000060"};
+    for (size_t i = 0; i < sizeof(bad_values) / sizeof(bad_values[0]); i++) {
+        char text[160];
+        int written = snprintf(text,
+                               sizeof(text),
+                               "config mqtt\n"
+                               "\toption max_request_timeout '%s'\n",
+                               bad_values[i]);
+        CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(text));
+
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config),
+                        CONFIG_PARSER_ERROR_INVALID_MAX_REQUEST_TIMEOUT);
+        CU_ASSERT_EQUAL(config.max_request_timeout, 60);
+        config_free_lists(&config);
+    }
+
+    init_minimal_valid_config(&config);
+    CU_ASSERT_EQUAL(config.max_request_timeout, 0);
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    CU_ASSERT_EQUAL(config.max_request_timeout, 60);
+    config.max_request_timeout = 1000;
+    CU_ASSERT_EQUAL(validate_config(&config), -18);
+    config.max_request_timeout = 999;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+}
+
+void
+test_config_clean_session_requires_true(void) {
+    const char *true_values[] = {"true", "1"};
+    for (size_t i = 0; i < sizeof(true_values) / sizeof(true_values[0]); i++) {
+        char text[160];
+        int written = snprintf(text,
+                               sizeof(text),
+                               "config mqtt\n"
+                               "\toption clean_session '%s'\n",
+                               true_values[i]);
+        CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(text));
+
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        CU_ASSERT_EQUAL(parse_config_text(text, &config), 0);
+        CU_ASSERT_EQUAL(config.clean_session, 1);
+        config_free_lists(&config);
+    }
+
+    const char *false_values[] = {"false", "0"};
+    for (size_t i = 0; i < sizeof(false_values) / sizeof(false_values[0]);
+         i++) {
+        char text[160];
+        int written = snprintf(text,
+                               sizeof(text),
+                               "config mqtt\n"
+                               "\toption clean_session '%s'\n",
+                               false_values[i]);
+        CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(text));
+
+        config_t config;
+        memset(&config, 0, sizeof(config));
+        config.clean_session = 1;
+        CU_ASSERT_EQUAL(parse_config_text(text, &config),
+                        CONFIG_PARSER_ERROR_CLEAN_SESSION_REQUIRED);
+        CU_ASSERT_EQUAL(config.clean_session, 1);
+        config_free_lists(&config);
+    }
+
+    config_t config;
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(
+        parse_config_text("config mqtt\n\toption host 'localhost'\n", &config),
+        0);
+    CU_ASSERT_EQUAL(config.clean_session, 1);
+    config_free_lists(&config);
+
+    memset(&config, 0, sizeof(config));
+    CU_ASSERT_EQUAL(parse_config_text("config mqtt\n"
+                                      "\toption clean_session 'maybe'\n",
+                                      &config),
+                    CONFIG_PARSER_ERROR);
+    config_free_lists(&config);
+
+    init_minimal_valid_config(&config);
+    config.clean_session = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), -17);
+    config.clean_session = 1;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+}
+
+void
+test_validate_config_max_inflight_requests_bounds(void) {
+    config_t config;
+    init_minimal_valid_config(&config);
+
+    config.max_inflight_requests = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), -19);
+    config.max_inflight_requests = 1;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    config.max_inflight_requests = 20;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    config.max_inflight_requests = CONFIG_MAX_INFLIGHT_REQUESTS;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    config.max_inflight_requests = CONFIG_MAX_INFLIGHT_REQUESTS + 1;
+    CU_ASSERT_EQUAL(validate_config(&config), -19);
+    config.max_inflight_requests = UINT16_MAX;
+    CU_ASSERT_EQUAL(validate_config(&config), -19);
+
+    config_t parsed;
+    memset(&parsed, 0, sizeof(parsed));
+    CU_ASSERT_EQUAL(
+        parse_config_text("config mqtt\n\toption host 'localhost'\n", &parsed),
+        0);
+    CU_ASSERT_EQUAL(parsed.max_inflight_requests, 20);
+    config_free_lists(&parsed);
+}
+
+void
+test_validate_config_filter_fields(void) {
+    config_t config;
+    init_minimal_valid_config(&config);
+
+    filter_t *filter = filter_new();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(filter);
+    config.head = filter;
+    filter->applies_tcp = 1;
+    filter->has_ip_range = 1;
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:192.168.1.0/120", &filter->iprange),
+                    0);
+    filter->has_port_range = 1;
+    filter->port_min = 502;
+    filter->port_max = 502;
+    filter->slave_id = 1;
+    filter->function_code = 3;
+    filter->register_address_min = 1;
+    filter->register_address_max = 10;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    filter->slave_id = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->slave_id = 248;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->slave_id = 247;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    filter->slave_id = 1;
+
+    const uint8_t supported_functions[] = {1, 2, 3, 4, 5, 6, 15, 16};
+    for (size_t i = 0;
+         i < sizeof(supported_functions) / sizeof(supported_functions[0]);
+         i++) {
+        filter->function_code = supported_functions[i];
+        CU_ASSERT_EQUAL(validate_config(&config), 0);
+    }
+    const uint8_t unsupported_functions[] = {
+        0, 7, 8, 9, 10, 11, 12, 13, 14, 17, 255};
+    for (size_t i = 0;
+         i < sizeof(unsupported_functions) / sizeof(unsupported_functions[0]);
+         i++) {
+        filter->function_code = unsupported_functions[i];
+        CU_ASSERT_EQUAL(validate_config(&config), -16);
+    }
+    filter->function_code = 3;
+
+    filter->register_address_min = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->register_address_min = 11;
+    filter->register_address_max = 10;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->register_address_min = 1;
+    filter->register_address_max = 65537;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->register_address_min = 65537;
+    filter->register_address_max = 65537;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->register_address_min = 1;
+    filter->register_address_max = 65536;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    filter->register_address_min = 1;
+    filter->register_address_max = 10;
+
+    filter->port_min = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->port_min = 503;
+    filter->port_max = 502;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->port_min = 1;
+    filter->port_max = 65535;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    filter->port_min = 502;
+    filter->port_max = 502;
+
+    filter->has_port_range = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->has_port_range = 2;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->has_port_range = 1;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    filter_free(&config.head);
+}
+
+void
+test_validate_config_filter_programmatic_targets(void) {
+    config_t config;
+    init_minimal_valid_config(&config);
+
+    filter_t *filter = filter_new();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(filter);
+    config.head = filter;
+    filter->slave_id = 1;
+    filter->function_code = 3;
+    filter->register_address_min = 1;
+    filter->register_address_max = 10;
+
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->applies_serial = 1;
+    CU_ASSERT_EQUAL(validate_config(&config), -12);
+    strcpy(filter->serial_id, "*");
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    filter->has_ip_range = 1;
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:192.168.1.0/120", &filter->iprange),
+                    0);
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->has_ip_range = 0;
+    filter->has_port_range = 1;
+    filter->port_min = 502;
+    filter->port_max = 502;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->has_port_range = 0;
+
+    filter->applies_tcp = 1;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->applies_tcp = 0;
+
+    strcpy(filter->serial_id, "");
+    CU_ASSERT_EQUAL(validate_config(&config), -12);
+    strcpy(filter->serial_id, "bad:id");
+    CU_ASSERT_EQUAL(validate_config(&config), -12);
+    strcpy(filter->serial_id, "missing");
+    CU_ASSERT_EQUAL(validate_config(&config), -12);
+    serial_gateway_t gateway;
+    init_valid_serial_gateway(&gateway);
+    config.serial_head = &gateway;
+    strcpy(filter->serial_id, "ttyusb0");
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    strcpy(filter->serial_id, "*");
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    config.serial_head = NULL;
+
+    filter->applies_serial = 0;
+    filter->applies_tcp = 1;
+    filter->has_port_range = 1;
+    filter->port_min = 502;
+    filter->port_max = 502;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+
+    filter->has_ip_range = 1;
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:192.168.1.0/120", &filter->iprange),
+                    0);
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    filter->has_hostname = 1;
+    strcpy(filter->hostname, "example.com");
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->has_ip_range = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    filter->hostname[0] = '\0';
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    strcpy(filter->hostname, "bad host");
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    memset(filter->hostname, 'a', sizeof(filter->hostname));
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    strcpy(filter->hostname, "example.com");
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    filter->has_hostname = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->has_hostname = 1;
+    filter->has_ip_range = 2;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->has_hostname = 0;
+    filter->has_ip_range = 1;
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:192.168.1.0/120", &filter->iprange),
+                    0);
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    filter_free(&config.head);
 }

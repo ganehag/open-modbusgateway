@@ -2,14 +2,24 @@
 #define REQUEST_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include <mosquitto.h>
+
+// Wire format byte: bits 0-3 select the request type, bits 4-5 are reserved,
+// bit 6 requests write read-back verification, and bit 7 requests intermediate
+// state replies.
+#define REQUEST_FORMAT_TYPE_MASK 0x0FU
+#define REQUEST_FORMAT_RESERVED_MASK 0x30U
+#define REQUEST_FLAG_VERIFY 0x40U
+#define REQUEST_FLAG_VERBOSE 0x80U
 
 typedef struct {
     struct mosquitto *mosq;
 
     uint8_t format;
+    uint8_t flags;
     unsigned long long int cookie;
     uint8_t ip_type;
     char ip[254];
@@ -30,6 +40,9 @@ typedef struct {
     char response_topic[1024];
     uint8_t response_qos;
     uint8_t response_retain;
+    bool internal;
+    size_t transport_lock_index;
+    bool transport_lock_held;
 } request_t;
 
 #define IP_TYPE_IPV4 0
@@ -43,15 +56,26 @@ typedef struct {
 #define RTU_DEFAULT_STOP_BITS 1
 
 char *
-join_regs_str(const uint16_t datalen, const uint16_t *data, const char *sep);
+join_regs_str(const size_t datalen, const uint16_t *data, const char *sep);
 
 void *handle_request(void *arg);
 int request_thread_reserve(void);
 void request_thread_release(void);
+int request_submit_internal(request_t *request);
+void request_begin_shutdown(void);
+bool request_is_shutting_down(void);
 int request_wait_for_completion(unsigned int timeout_ms);
 void request_set_inflight_limit(unsigned int limit);
 void request_transport_lock(const request_t *request);
+int request_transport_lock_until(const request_t *request,
+                                 unsigned int timeout_ms);
 void request_transport_unlock(const request_t *request);
+int request_serial_device_lock(const request_t *request,
+                               unsigned int timeout_ms,
+                               int *locked_fd,
+                               char *failure_reason,
+                               size_t failure_reason_size);
+void request_serial_device_unlock(int locked_fd);
 int request_validate_modbus(const request_t *request, int one_based_address);
 
 #endif

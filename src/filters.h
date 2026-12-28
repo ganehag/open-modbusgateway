@@ -12,6 +12,8 @@ typedef struct filter {
     uint8_t applies_serial;
     uint8_t has_ip_range;
     uint8_t has_hostname;
+    // TCP filters require an explicit port range; matching fails closed if
+    // unset.
     uint8_t has_port_range;
     iprange_t iprange;
     char hostname[254];
