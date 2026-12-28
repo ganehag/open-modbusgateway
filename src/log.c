@@ -56,6 +56,98 @@ report_logfile_error(const char *path, int error) {
     }
 }
 
+static int
+log_parent_directory_is_safe(const char *path) {
+    char dir[PATH_MAX];
+    size_t length = strlen(path);
+    if (length == 0 || length >= sizeof(dir)) {
+        return 0;
+    }
+    memcpy(dir, path, length + 1);
+
+    char *slash = strrchr(dir, '/');
+    if (slash == NULL) {
+        strcpy(dir, ".");
+    } else if (slash == dir) {
+        slash[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+
+    struct stat info;
+    if (stat(dir, &info) != 0 || !S_ISDIR(info.st_mode)) {
+        return 0;
+    }
+    // Sticky directories such as /tmp protect against other users replacing
+    // entries. A non-sticky parent is only trusted when root owns it and it is
+    // not group/world writable.
+    if ((info.st_mode & S_ISVTX) != 0) {
+        return 1;
+    }
+    return info.st_uid == 0 && (info.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+}
+
+static int
+log_path_is_dev_null(const char *path, const struct stat *info) {
+    if (strcmp(path, "/dev/null") != 0 || !S_ISCHR(info->st_mode)) {
+        return 0;
+    }
+    struct stat null_info;
+    if (stat("/dev/null", &null_info) != 0 || !S_ISCHR(null_info.st_mode)) {
+        return 0;
+    }
+    return info->st_rdev == null_info.st_rdev;
+}
+
+static int
+validate_logfile_fd(const char *path,
+                    int fd,
+                    const struct stat *info,
+                    int *error_out) {
+    if (S_ISCHR(info->st_mode)) {
+        if (!log_path_is_dev_null(path, info)) {
+            *error_out = EINVAL;
+            return -1;
+        }
+        return 0;
+    }
+    if (!S_ISREG(info->st_mode)) {
+        *error_out = EINVAL;
+        return -1;
+    }
+    if (info->st_nlink != 1) {
+        *error_out = EINVAL;
+        return -1;
+    }
+
+    uid_t euid = geteuid();
+    if (euid != 0 && info->st_uid != euid) {
+        *error_out = EPERM;
+        return -1;
+    }
+    if (euid == 0 && info->st_uid != 0) {
+        // Root may manage a log handed over to the runtime user, but only in a
+        // trusted root-owned directory or a sticky directory such as /tmp.
+        if (!log_parent_directory_is_safe(path) ||
+            (info->st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            *error_out = EPERM;
+            return -1;
+        }
+    }
+
+    if (fchmod(fd, 0600) != 0) {
+        int saved_errno = errno;
+        // Rotation may hand over ownership; an owner mismatch can make chmod
+        // fail with EPERM. Continue when the file is already private.
+        if (!(saved_errno == EPERM && info->st_uid != euid &&
+              (info->st_mode & 0077) == 0)) {
+            *error_out = saved_errno;
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static FILE *
 open_logfile_stream(const char *path, int *error_out) {
     if (error_out != NULL) {
@@ -96,18 +188,11 @@ open_logfile_stream(const char *path, int *error_out) {
         }
         return NULL;
     }
-    if (!S_ISREG(info.st_mode) && !S_ISCHR(info.st_mode)) {
+    int validation_error = 0;
+    if (validate_logfile_fd(path, fd, &info, &validation_error) != 0) {
         close(fd);
         if (error_out != NULL) {
-            *error_out = EINVAL;
-        }
-        return NULL;
-    }
-    if (S_ISREG(info.st_mode) && fchmod(fd, 0600) != 0) {
-        int saved_errno = errno;
-        close(fd);
-        if (error_out != NULL) {
-            *error_out = saved_errno;
+            *error_out = validation_error;
         }
         return NULL;
     }
@@ -268,6 +353,29 @@ close_logfile(void) {
     logfile = stderr;
     configured_log_path[0] = '\0';
     pthread_mutex_unlock(&log_mutex);
+}
+
+int
+log_chown(uid_t uid, gid_t gid) {
+    pthread_mutex_lock(&log_mutex);
+    if (configured_log_path[0] == '\0' || logfile == NULL ||
+        logfile == stderr || logfile == stdout || logfile == stdin) {
+        pthread_mutex_unlock(&log_mutex);
+        errno = EINVAL;
+        return -1;
+    }
+    int fd = fileno(logfile);
+    if (fd < 0) {
+        int saved_errno = errno != 0 ? errno : EBADF;
+        pthread_mutex_unlock(&log_mutex);
+        errno = saved_errno;
+        return -1;
+    }
+    int result = fchown(fd, uid, gid);
+    int saved_errno = errno;
+    pthread_mutex_unlock(&log_mutex);
+    errno = saved_errno;
+    return result;
 }
 
 void

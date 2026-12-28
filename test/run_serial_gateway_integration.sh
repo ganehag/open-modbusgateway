@@ -161,6 +161,7 @@ fi
 COOKIE=123456789
 SERIAL_ID="integration"
 MASTER_DEV="$TMPDIR/tty_master"
+MASTER_ALIAS="$TMPDIR/tty_master_alias"
 SLAVE_DEV="$TMPDIR/tty_slave"
 
 wait_for_pty_links() {
@@ -270,6 +271,10 @@ echo "[INFO] Creating virtual serial link with socat"
 SOCAT_PID=$!
 CLEANUP_PIDS+=("$SOCAT_PID")
 wait_for_pty_links 10
+
+# Exercise the serial gateway through a symlink alias to ensure the lock and
+# libmodbus use the same locked inode (/proc/self/fd/<fd>) on real PTYs.
+ln -s "$MASTER_DEV" "$MASTER_ALIAS"
 
 echo "[INFO] Building RTU slave simulator"
 if ! "$GCC_BIN" -o "$TMPDIR/rtu_slave_sim" "$ROOT_DIR/test/rtu_slave_sim.c" \
@@ -585,7 +590,7 @@ config automation
 
 config serial_gateway
     option id '$SERIAL_ID'
-    option device '$MASTER_DEV'
+    option device '$MASTER_ALIAS'
     option baudrate '115200'
     option parity 'even'
     option data_bits '8'

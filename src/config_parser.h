@@ -14,6 +14,7 @@
 // operator-misconfigured file from exhausting threads or unbounded memory.
 #define CONFIG_MAX_INFLIGHT_REQUESTS 256U
 #define CONFIG_MAX_RULES 256U
+#define CONFIG_MAX_HOSTNAME_CACHE CONFIG_MAX_RULES
 #define CONFIG_MAX_SERIAL_GATEWAYS 64U
 #define CONFIG_DEFAULT_MAX_REQUEST_TIMEOUT 60U
 #define CONFIG_MAX_REQUEST_TIMEOUT 999U
@@ -160,6 +161,10 @@ int validate_config(config_t *config);
 int is_valid_hostname(const char *hostname);
 int is_valid_ipv4(const char *ip);
 int is_valid_ipv6(const char *ip);
+// Scoped or link-local IPv6 addresses cannot be represented without a zone
+// identifier (or are unusable for pinned connections), so reject them.
+int is_usable_pinned_ipv6_address(const struct in6_addr *address,
+                                  uint32_t scope_id);
 
 serial_gateway_t *serial_gateway_find(serial_gateway_t *head, const char *id);
 void serial_gateway_free(serial_gateway_t **head);

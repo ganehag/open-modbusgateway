@@ -46,15 +46,17 @@ path still refers to the inode it locked. The parent waits until local setup,
 including configuration, Lua, MQTT/TLS initialization, and logfile opening,
 succeeds before reporting success; an unreachable broker is retried in the
 background. Daemon startup fails if `/var/log/openmmg.log` cannot be opened
-safely. The daemon runs with umask `077` and redirects standard input, output,
-and error to `/dev/null`; log files are opened with `O_NOFOLLOW`; the PID file
-and regular log files are forced to mode `0600`, and symlinks or FIFOs are
-rejected for log files. In daemon mode the child also disables core dumps
-(`RLIMIT_CORE` set to zero) and, on Linux, marks itself non-dumpable with
-`prctl(PR_SET_DUMPABLE, 0)` to limit exposure of MQTT passwords and TLS keys in
-memory; failures to apply these limits are logged and do not abort startup.
-Foreground mode leaves core-dump and dumpability settings unchanged for
-debugging.
+safely. The daemon runs with umask `077`, redirects standard input, output,
+and error to `/dev/null`, and closes inherited descriptors above standard
+error except those needed for startup and the configuration lock. Log files
+are opened with `O_NOFOLLOW`; regular log files must have a single link, and
+symlinks, FIFOs, devices other than `/dev/null`, or files owned by another
+user in an untrusted directory are rejected. The PID file and regular log
+files are forced to mode `0600`. In both foreground and daemon modes the
+gateway disables core dumps (`RLIMIT_CORE` set to zero) and, on Linux, marks
+itself non-dumpable with `prctl(PR_SET_DUMPABLE, 0)` early at startup and
+again after a privilege drop, to limit exposure of MQTT passwords and TLS keys
+in memory; failures to apply these limits are logged and do not abort startup.
 
 The gateway ignores `SIGPIPE`. In daemon mode, `SIGHUP` reopens the configured
 daemon log file (`/var/log/openmmg.log`) without stopping the gateway or
@@ -208,8 +210,11 @@ Use TLS for the MQTT connection in production. When TLS is configured (with
 which verifies both the broker certificate chain against the configured CA and
 the broker hostname. `tls_version` accepts `tlsv1.2` and `tlsv1.3`; `tlsv1.3`
 requires a broker and a libmosquitto/OpenSSL build that support TLS 1.3.
-Legacy protocol versions (`tlsv1.0`, `tlsv1.1`, `sslv3`, and so on) are
-rejected during configuration parsing. Keep `verify_ca_cert` true in production:
+Because libmosquitto maps this setting to OpenSSL's minimum protocol version,
+`tlsv1.2` can still negotiate TLS 1.3 with a capable broker. Legacy protocol
+versions (`tlsv1.0`, `tlsv1.1`, `sslv3`, and so on) are rejected during
+configuration validation, including for programmatically constructed configs.
+Keep `verify_ca_cert` true in production:
 setting it to `false` disables both CA-chain and hostname verification, making
 the connection insecure and vulnerable to interception or spoofing. Running
 without certificate verification is acceptable only in isolated test
@@ -218,10 +223,11 @@ environments.
 At startup, after the daemon log file is open (or before entering the main loop
 in foreground mode), the gateway logs fixed warning messages without including
 credentials for insecure configurations: MQTT username/password configured
-without TLS, TLS configured with `verify_ca_cert=false`, and
-`max_inflight_requests` above 100. These warnings do not prevent startup.
-`clean_session=false` is rejected by configuration validation rather than
-warned about.
+without TLS, TLS configured with `verify_ca_cert=false`,
+`max_inflight_requests` above 100, and running as root without an effective uid
+drop (including `run_as_group` without `run_as_user`). These warnings do not
+prevent startup. `clean_session=false` is rejected by configuration validation
+rather than warned about.
 
 Operational hardening:
 
@@ -245,20 +251,26 @@ Operational hardening:
 - Set the broker's `max_packet_size` to a small value appropriate for your
   requests (for example 4096 bytes; the gateway rejects request payloads above
   2 KiB) so oversized messages are rejected before delivery.
-- Single-instance locking is applied to the resolved configuration file for
-  both foreground and daemon mode; a second process using the same config
-  fails. Pipe/`/dev/fd` config sources skip this advisory lock with a warning.
-  Serial transactions additionally take an OS advisory lock on the actual
-  serial device, covering alias paths and multiple processes.
+- Single-instance locking is applied in both foreground and daemon mode using
+  a stable lock file keyed by the canonical configuration path (under
+  `/run/openmmg` for root and `/tmp/openmmg-locks-<uid>` for other users);
+  a second process using the same config fails even if the config is replaced
+  atomically or reached through a symlink. The config is parsed from the same
+  descriptor that is locked. Regular files supplied through `/dev/stdin` or
+  `/dev/fd/N` are still locked; only genuine non-regular pipe sources skip the
+  lock with a warning. Serial transactions additionally take an OS advisory
+  lock tied to the actually opened serial device inode, covering alias paths
+  and multiple processes.
 - Log rotation is not automatic, but an external rotation tool (for example
   `logrotate`) can rotate the daemon log file and send `SIGHUP` to reopen the
-  configured log path; reopening applies the same `O_NOFOLLOW` and
-  regular-file checks, and if reopening fails the daemon keeps the previous
-  stream and logs the failure. This applies only to the daemon's configured
-  log file; foreground logging goes to standard error, so `SIGHUP` reopening is
-  a no-op. Keep log permissions restrictive, and ensure the runtime user can
-  access the log file and its directory if it must create or reopen a rotated
-  file.
+  configured log path; reopening applies the same `O_NOFOLLOW`, owner,
+  link-count, and regular-file checks, and if reopening fails the daemon keeps
+  the previous stream and logs the failure. The daemon log descriptor is
+  handed to the runtime user with `fchown`, not by pathname. This applies only
+  to the daemon's configured log file; foreground logging goes to standard
+  error, so `SIGHUP` reopening is a no-op. Keep log permissions restrictive,
+  and ensure the runtime user owns the rotated log file or can create a new
+  file in the log directory if it must reopen after rotation.
 - Request text is sanitized before logging (blocked-request payloads are
   truncated and non-printable characters replaced). Error replies never include
   the actual read-back value and are never retained.
@@ -393,21 +405,22 @@ declared `config serial_gateway` entry; `*` matches any serial gateway, subject
 to the rule's other fields. Register ranges are one-based, so zero is not a
 valid rule endpoint.
 
-TCP hostname rules are DNS-pinned during configuration validation. Each
-hostname is resolved once at startup with `getaddrinfo`; startup fails if
-resolution fails or returns no supported numeric address. Up to four unique
-numeric addresses are stored, with IPv4 and IPv6 both retained when available
-(the pinned order alternates IPv4 first, then IPv6, in resolver order) and IPv4
-strings canonicalized. A request must still name the configured hostname
-(case-insensitively), but the Modbus TCP connection uses the first pinned
-numeric address and never re-resolves the hostname per request, preventing DNS
-rebinding. Additional pinned addresses are stored but not currently used for
-connection failover. Restart/reload the gateway when DNS changes for a hostname
-rule; configuration and pinned addresses are loaded at startup (SIGHUP only
-reopens the log). For fixed devices, prefer static CIDR rules so runtime traffic
-does not depend on DNS availability. Programmatically submitted internal
-requests and Lua automation helpers that construct a hostname target directly
-may still resolve that hostname when they open a connection.
+TCP hostname rules are DNS-pinned during configuration validation. Each unique
+hostname is resolved once at startup with `getaddrinfo` and the result is
+copied to every port/register slice of the rule; startup fails if resolution
+fails or returns no supported numeric address. Scoped or link-local IPv6
+addresses cannot be represented safely as pinned targets and are rejected.
+Up to four unique numeric addresses are stored, with IPv4 and IPv6 both
+retained when available (the pinned order alternates IPv4 first, then IPv6, in
+resolver order) and IPv4 strings canonicalized. A request must still name the
+configured hostname (case-insensitively), but the Modbus TCP connection uses
+the first pinned numeric address and never re-resolves the hostname per
+request, preventing DNS rebinding. Additional pinned addresses are stored but
+not currently used for connection failover. Restart/reload the gateway when
+DNS changes for a hostname rule; configuration and pinned addresses are loaded
+at startup (SIGHUP only reopens the log). For fixed devices, prefer static CIDR
+rules so runtime traffic does not depend on DNS availability. Programmatic
+requests that name a hostname without a pinned address fail closed.
 
 ## Lua automation
 
@@ -446,8 +459,9 @@ logged or placed in an error reply.
 
 Scripts may use `gateway.log()`, `gateway.now_ms()`, and
 `gateway.submit_write_to(target, address, values)` for permitted auxiliary
-work. `gateway.log()` messages are sanitized, truncated, and subject to a
-per-callback quota. `gateway.now_ms()` returns a monotonic millisecond
+work. `gateway.log()` messages are sanitized, truncated, and subject to both a
+per-callback quota and a global automation rate limit of 256 lines or 64 KiB per
+second. `gateway.now_ms()` returns a monotonic millisecond
 timestamp suitable for TTL and duplicate-suppression checks, or `nil, reason`
 if the monotonic clock is unavailable. Timestamps from `gateway.now_ms()` and
 event `timestamp_ms` fields are integers on Lua 5.3/5.4 and doubles on Lua
@@ -456,8 +470,9 @@ event `timestamp_ms` fields are integers on Lua 5.3/5.4 and doubles on Lua
 `nil, reason`.
 `gateway.submit_write_to()` validates the request, applies the
 configured filter rules, and queues an internal function-16 write on the normal
-Modbus request queue; it returns `true` once queued, or `nil, reason` on
-failure. It is asynchronous: it does not wait for the Modbus operation, publish
+Modbus request queue with a timeout bounded by `max_request_timeout`; it returns
+`true` once queued, or `nil, reason` on failure. It is asynchronous: it does
+not wait for the Modbus operation, publish
 MQTT replies, or trigger external-write/request/result callbacks. Outcomes are
 delivered to `on_internal_write(event)` when defined: `event.name` is
 `internal_write_succeeded` or `internal_write_failed`, and failures include
@@ -478,12 +493,13 @@ and `ip_type` fields. Rejected-request events do not include `target`.
 `gateway.read_registers(address, count)` and
 `gateway.write_registers(address, values)` helpers remain available for now.
 They perform blocking synchronous Modbus calls using the active request context
-during before- and after-hooks and are deprecated for new scripts. Their
-5-second wall-clock budget per Lua callback is best-effort: the gateway bounds
-the serial transport lock wait, adjusts response timeouts to the remaining
-deadline, and checks the deadline before and after I/O, but name resolution and
-`modbus_connect()` are not cancellable and can still exceed the budget and block
-the main loop. They still block the main loop while executing. See
+during before- and after-hooks and are deprecated for new scripts. They reuse
+the request's pinned numeric address for hostname rules and never re-resolve
+DNS. Their 5-second wall-clock budget per Lua callback is enforced in the Lua
+instruction hook and after I/O; the gateway bounds the serial transport lock
+wait and adjusts response timeouts to the remaining deadline, but an already
+started `modbus_connect()` is not cancellable and can still exceed the budget
+and block the main loop. They still block the main loop while executing. See
 `examples/automation.lua.example` for
 an inactivity-reset example and `examples/dedup.lua.example` for bounded
 in-memory duplicate-command suppression. The dedup example is client-provided,
@@ -502,19 +518,23 @@ not available. Bytecode scripts are rejected (maximum script size 1 MiB);
 automation scripts must be plain Lua source. `print`, `warn`, and
 `collectgarbage` are disabled, as are the pattern functions `string.find`,
 `string.match`, `string.gmatch`, `string.gsub`, and Lua 5.1 `string.gfind`,
-plus `table.move`. `string.rep` and `table.concat/insert/remove/sort` are
-bounded wrappers that reject metatable-backed tables, oversized lengths/ranges,
-and outputs beyond the memory limit. Each top-level script load or callback
-invocation has a 100,000-instruction budget checked in 1,000-instruction steps
-and a 5-second wall-clock callback budget; before-hook and after-hook chains
-each share one 5-second deadline, 32-line/8 KiB log quota, and 16-submission
-quota across the hooks in that chain. The Lua state has a 1 MiB allocator
-limit. Exceeding a limit aborts that callback/chain and logs the error.
-`on_timer` fires at most once per second. `gateway.log` is sanitized and
-truncated; `submit_write_to` cannot be called from `on_internal_write` and
-reserves internal completion queue capacity before starting a worker. Legacy
-synchronous helpers share the same submission and timeout budgets, with the
-best-effort caveat for non-cancellable name resolution and `modbus_connect()`
+`string.pack`/`packsize`/`unpack`, and `table.move`. `string.rep` and
+`table.concat/insert/remove/sort` are bounded wrappers that reject
+metatable-backed tables, oversized lengths/ranges, and outputs beyond the
+memory limit. Each top-level script load or callback invocation has a
+100,000-instruction budget checked in 1,000-instruction steps and a 5-second
+wall-clock callback budget enforced from the instruction hook and after
+execution; before-hook and after-hook chains each share one 5-second deadline,
+32-line/8 KiB log quota, and 16-submission quota across the hooks in that
+chain. All Lua `gateway.log` writes also share a 256-line/64 KiB per-second
+global rate limit. The Lua state has a 1 MiB allocator limit. Exceeding a limit
+aborts that callback/chain and logs the error. `on_timer` fires at most once per
+second after the previous timer callback finishes. `gateway.log` is sanitized
+and truncated; `submit_write_to` cannot be called from `on_internal_write` and
+reserves internal completion queue capacity before starting a worker. Target
+descriptors fail closed instead of reusing IDs once the identifier range is
+exhausted. Legacy synchronous helpers share the same submission and timeout
+budgets, with the best-effort caveat for non-cancellable `modbus_connect()`
 noted above. Hook rejection reasons and Lua error messages are sanitized and
 truncated before logging or replying.
 
@@ -530,10 +550,11 @@ protocols stricter:
   configuration files are limited to 256 `config rule` sections and 64
   `config serial_gateway` sections.
 - TCP rules require an explicit `port`.
-- Rule hostnames must be real hostnames and are resolved/pinned during startup
-  validation; startup fails if a hostname cannot be resolved. Restart or reload
-  after DNS changes, and use `/32` or CIDR for numeric addresses and static
-  devices.
+- Rule hostnames must be real hostnames and are resolved/pinned once per
+  unique hostname during startup validation; startup fails if a hostname
+  cannot be resolved or resolves only to scoped/link-local IPv6 addresses.
+  Restart or reload after DNS changes, and use `/32` or CIDR for numeric
+  addresses and static devices.
 - `tls_version` accepts `tlsv1.2` (default) and `tlsv1.3`; legacy TLS versions
   remain rejected.
 - IPv4-mapped IPv6 CIDRs require prefix `/96` or longer; use IPv4 CIDR syntax
@@ -547,8 +568,8 @@ protocols stricter:
 - `write_registers_to` was removed; migrate Lua scripts to
   `submit_write_to` and handle asynchronous results via `on_internal_write`.
 - Lua pattern functions (`string.find/match/gmatch/gsub/gfind`),
-  `collectgarbage`, `print`, `warn`, `table.move`, and bytecode scripts are
-  disabled.
+  `string.pack/packsize/unpack`, `collectgarbage`, `print`, `warn`,
+  `table.move`, and bytecode scripts are disabled.
 - Error replies are never retained, and `VERIFY` mismatch errors omit the
   actual read-back value.
 - Unit test suite now includes a separate `request_tests` binary.

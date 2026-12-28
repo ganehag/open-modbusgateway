@@ -36,8 +36,13 @@
 #define AUTOMATION_LOG_MESSAGE_LIMIT 256
 #define AUTOMATION_LOG_LINE_QUOTA 32
 #define AUTOMATION_LOG_BYTE_QUOTA 8192
+#define AUTOMATION_GLOBAL_LOG_WINDOW_MS 1000
+#define AUTOMATION_GLOBAL_LOG_LINE_QUOTA 256
+#define AUTOMATION_GLOBAL_LOG_BYTE_QUOTA 65536
 #define AUTOMATION_SUBMISSION_QUOTA 16
 #define AUTOMATION_TABLE_LENGTH_LIMIT 4096
+#define AUTOMATION_TABLE_CONCAT_INSTRUCTION_COST 8U
+#define AUTOMATION_DEFAULT_REQUEST_TIMEOUT 10U
 #define AUTOMATION_SCRIPT_SIZE_LIMIT (1024U * 1024U)
 #define AUTOMATION_REGISTRY_SETMETATABLE "openmmg.automation.setmetatable"
 #define AUTOMATION_REGISTRY_STRING_REP "openmmg.automation.string.rep"
@@ -49,10 +54,16 @@
 static lua_State *automation_state;
 static int instruction_budget;
 static int instruction_exhausted;
+static int deadline_exhausted;
 static int64_t callback_deadline_ms;
 static unsigned int callback_log_lines;
 static size_t callback_log_bytes;
 static int callback_log_quota_notified;
+static int64_t global_log_window_start_ms;
+static unsigned int global_log_lines;
+static size_t global_log_bytes;
+static int global_log_window_ready;
+static int global_log_quota_notified;
 static unsigned int callback_submissions;
 static int callback_chain_depth;
 static int in_internal_write_callback;
@@ -319,16 +330,30 @@ automation_sanitize_cstring(char *destination,
                                     source != NULL ? strlen(source) : 0);
 }
 
-static void
-lua_instruction_hook(lua_State *state, lua_Debug *debug) {
-    (void)debug;
+static int
+lua_instruction_hook_step(lua_State *state) {
+    if (callback_deadline_ms > 0) {
+        int64_t now_ms = 0;
+        if (automation_now_ms(&now_ms) != 0 || now_ms >= callback_deadline_ms) {
+            instruction_budget = 0;
+            deadline_exhausted = 1;
+            return luaL_error(state,
+                              "automation callback time budget exceeded");
+        }
+    }
     if (instruction_budget > AUTOMATION_HOOK_INTERVAL) {
         instruction_budget -= AUTOMATION_HOOK_INTERVAL;
-        return;
+        return 0;
     }
     instruction_budget = 0;
     instruction_exhausted = 1;
-    luaL_error(state, "automation instruction limit exceeded");
+    return luaL_error(state, "automation instruction limit exceeded");
+}
+
+static void
+lua_instruction_hook(lua_State *state, lua_Debug *debug) {
+    (void)debug;
+    (void)lua_instruction_hook_step(state);
 }
 
 typedef int (*automation_lua_operation_t)(lua_State *state, void *data);
@@ -367,7 +392,7 @@ automation_run_protected(automation_lua_operation_t operation, void *data) {
 static void
 automation_log_lua_error(const char *label) {
     if (automation_state == NULL) {
-        flog(logfile, "%s: unknown Lua error\n", label);
+        flog(NULL, "%s: unknown Lua error\n", label);
         return;
     }
     int type = lua_type(automation_state, -1);
@@ -377,14 +402,14 @@ automation_log_lua_error(const char *label) {
         char safe_message[AUTOMATION_LOG_MESSAGE_LIMIT + 1];
         automation_sanitize_text(
             safe_message, sizeof(safe_message), message, length);
-        flog(logfile, "%s: %s\n", label, safe_message);
+        flog(NULL, "%s: %s\n", label, safe_message);
     } else if (type == LUA_TNUMBER) {
-        flog(logfile,
+        flog(NULL,
              "%s: %.14g\n",
              label,
              (double)lua_tonumber(automation_state, -1));
     } else {
-        flog(logfile, "%s: unknown Lua error\n", label);
+        flog(NULL, "%s: unknown Lua error\n", label);
     }
 }
 
@@ -394,7 +419,7 @@ automation_report_lua_error(const char *label, int status) {
         automation_log_lua_error(label);
         lua_pop(automation_state, 1);
     } else {
-        flog(logfile, "%s: Lua execution unavailable\n", label);
+        flog(NULL, "%s: Lua execution unavailable\n", label);
     }
 }
 
@@ -404,6 +429,28 @@ automation_reset_callback_quotas(void) {
     callback_log_bytes = 0;
     callback_log_quota_notified = 0;
     callback_submissions = 0;
+}
+
+static void
+automation_reset_global_log_limiter(void) {
+    global_log_window_start_ms = 0;
+    global_log_lines = 0;
+    global_log_bytes = 0;
+    global_log_window_ready = 0;
+    global_log_quota_notified = 0;
+}
+
+static int
+automation_abort_pending(void) {
+    return instruction_exhausted || deadline_exhausted;
+}
+
+static int
+automation_raise_abort(lua_State *state) {
+    if (deadline_exhausted) {
+        return luaL_error(state, "automation callback time budget exceeded");
+    }
+    return luaL_error(state, "automation instruction limit exceeded");
 }
 
 // Hook chains (before-request hooks and after-response hooks) share one
@@ -450,13 +497,12 @@ automation_run_budgeted(const char *label,
     memory_error_pending = 0;
     instruction_budget = AUTOMATION_INSTRUCTION_LIMIT;
     instruction_exhausted = 0;
+    deadline_exhausted = 0;
     if (chain_member) {
         unsigned int remaining_ms = 0;
         if (callback_chain_depth <= 0 ||
             automation_deadline_remaining_ms(&remaining_ms) != 0) {
-            flog(logfile,
-                 "%s: automation callback time budget exceeded\n",
-                 label);
+            flog(NULL, "%s: automation callback time budget exceeded\n", label);
             return -1;
         }
     } else {
@@ -464,7 +510,7 @@ automation_run_budgeted(const char *label,
         callback_deadline_ms = 0;
         int64_t now_ms = 0;
         if (automation_now_ms(&now_ms) != 0) {
-            flog(logfile, "%s: clock unavailable\n", label);
+            flog(NULL, "%s: clock unavailable\n", label);
             return -1;
         }
         callback_deadline_ms = now_ms + AUTOMATION_CALLBACK_BUDGET_MS;
@@ -475,6 +521,14 @@ automation_run_budgeted(const char *label,
                 AUTOMATION_HOOK_INTERVAL);
     int status = automation_run_protected(operation, data);
     lua_sethook(automation_state, NULL, 0, 0);
+    // A blocking C library call can return after the deadline without another
+    // Lua hook invocation; enforce the deadline again after the callback.
+    if (!deadline_exhausted && callback_deadline_ms > 0) {
+        int64_t now_ms = 0;
+        if (automation_now_ms(&now_ms) != 0 || now_ms >= callback_deadline_ms) {
+            deadline_exhausted = 1;
+        }
+    }
     if (!chain_member) {
         callback_deadline_ms = 0;
     }
@@ -485,11 +539,18 @@ automation_run_budgeted(const char *label,
         automation_collect_garbage(automation_state);
         memory_error_pending = 0;
     }
+    if (deadline_exhausted) {
+        if (status > 0) {
+            lua_pop(automation_state, 1);
+        }
+        flog(NULL, "%s: automation callback time budget exceeded\n", label);
+        return -1;
+    }
     if (instruction_exhausted) {
         if (status > 0) {
             lua_pop(automation_state, 1);
         }
-        flog(logfile, "%s: automation instruction limit exceeded\n", label);
+        flog(NULL, "%s: automation instruction limit exceeded\n", label);
         return -1;
     }
     if (status != LUA_OK) {
@@ -513,11 +574,11 @@ lua_automation_pcall(lua_State *state) {
         automation_collect_garbage(state);
         memory_error_pending = 0;
     }
-    // Script pcall/xpcall must not be able to swallow instruction exhaustion;
-    // re-raise until the protected top-level callback catches it.
-    if (instruction_exhausted) {
+    // Script pcall/xpcall must not be able to swallow instruction or deadline
+    // exhaustion; re-raise until the protected top-level callback catches it.
+    if (automation_abort_pending()) {
         lua_settop(state, 0);
-        return luaL_error(state, "automation instruction limit exceeded");
+        return automation_raise_abort(state);
     }
     if (status == LUA_OK) {
         lua_pushboolean(state, 1);
@@ -556,9 +617,9 @@ lua_automation_xpcall(lua_State *state) {
         automation_collect_garbage(state);
         memory_error_pending = 0;
     }
-    if (instruction_exhausted) {
+    if (automation_abort_pending()) {
         lua_settop(state, 0);
-        return luaL_error(state, "automation instruction limit exceeded");
+        return automation_raise_abort(state);
     }
     if (status == LUA_OK) {
         lua_remove(state, 1);
@@ -583,9 +644,9 @@ lua_automation_xpcall(lua_State *state) {
         automation_collect_garbage(state);
         memory_error_pending = 0;
     }
-    if (instruction_exhausted) {
+    if (automation_abort_pending()) {
         lua_settop(state, 0);
-        return luaL_error(state, "automation instruction limit exceeded");
+        return automation_raise_abort(state);
     }
     if (handler_status != LUA_OK) {
         lua_pop(state, 1);
@@ -715,42 +776,46 @@ lua_automation_string_rep(lua_State *state) {
         }
     }
 
-    if (length == 0) {
-        lua_pushliteral(state, "");
-        return 1;
-    }
+    uint64_t limit = AUTOMATION_MEMORY_LIMIT;
+    uint64_t base_length = (uint64_t)length;
+    uint64_t separator = (uint64_t)separator_length;
+    uint64_t repeat_count = (uint64_t)count;
     if (too_large) {
+        // Only an empty result can be valid for a huge repeat count: empty
+        // base string and no separator.
+        if (base_length == 0 && separator == 0) {
+            lua_pushliteral(state, "");
+            return 1;
+        }
         return luaL_error(state, "string.rep result exceeds memory limit");
     }
     if (count == 0) {
         lua_pushliteral(state, "");
         return 1;
     }
-
-    uint64_t limit = AUTOMATION_MEMORY_LIMIT;
-    uint64_t base_length = (uint64_t)length;
-    uint64_t repeat_count = (uint64_t)count;
-    uint64_t total = base_length;
     if (base_length > limit || repeat_count > limit) {
         return luaL_error(state, "string.rep result exceeds memory limit");
     }
-    if (repeat_count > 1) {
+    uint64_t total = 0;
+    if (base_length > 0) {
         if (base_length > limit / repeat_count) {
             return luaL_error(state, "string.rep result exceeds memory limit");
         }
         total = base_length * repeat_count;
-        if (separator_length > 0) {
-            uint64_t gaps = repeat_count - 1;
-            uint64_t remaining = limit - total;
-            if ((uint64_t)separator_length > remaining / gaps) {
-                return luaL_error(state,
-                                  "string.rep result exceeds memory limit");
-            }
-            total += (uint64_t)separator_length * gaps;
+    }
+    if (separator > 0 && repeat_count > 1) {
+        uint64_t gaps = repeat_count - 1;
+        if (separator > limit || separator > (limit - total) / gaps) {
+            return luaL_error(state, "string.rep result exceeds memory limit");
         }
+        total += separator * gaps;
     }
     if (total > limit) {
         return luaL_error(state, "string.rep result exceeds memory limit");
+    }
+    if (total == 0) {
+        lua_pushliteral(state, "");
+        return 1;
     }
     return automation_call_registry_function(
         state, AUTOMATION_REGISTRY_STRING_REP, 1);
@@ -800,6 +865,19 @@ lua_automation_table_concat(lua_State *state) {
         lua_pushliteral(state, "");
         return 1;
     }
+    // The native C implementation converts every numeric element without
+    // invoking Lua hooks. Charge a proportional instruction cost so repeated
+    // full-table conversions cannot bypass the callback budget.
+    uint64_t element_count = (uint64_t)(end - start + 1);
+    uint64_t instruction_cost =
+        element_count * (uint64_t)AUTOMATION_TABLE_CONCAT_INSTRUCTION_COST;
+    if (instruction_budget <= 0 ||
+        instruction_cost >= (uint64_t)instruction_budget) {
+        instruction_budget = 0;
+        instruction_exhausted = 1;
+        return luaL_error(state, "automation instruction limit exceeded");
+    }
+    instruction_budget -= (int)instruction_cost;
     for (lua_Integer i = start; i <= end; i++) {
         lua_rawgeti(state, table, (int)i);
         int type = lua_type(state, -1);
@@ -893,10 +971,9 @@ lua_automation_table_sort(lua_State *state) {
 static unsigned int
 automation_allocate_target_id(void) {
     if (next_target_id == 0 || next_target_id > AUTOMATION_TARGET_ID_MAX) {
-        // IDs restart at 1 only after a full wrap. Drop all cached target
-        // descriptors so a stale entry with a reused ID can never alias.
-        memset(targets, 0, sizeof(targets));
-        next_target_id = 1;
+        // Never reuse IDs after the monotonic range is exhausted: scripts may
+        // still hold old IDs, which must not alias newly issued endpoints.
+        return 0;
     }
     return next_target_id++;
 }
@@ -907,26 +984,70 @@ automation_store_target(const request_t *request) {
         request_t *saved = &targets[i].request;
         if (targets[i].id != 0 && saved->format == request->format &&
             saved->slave_id == request->slave_id &&
+            saved->resolved_ip_type == request->resolved_ip_type &&
+            strcmp(saved->resolved_ip, request->resolved_ip) == 0 &&
             ((request->format == 1 &&
               strcmp(saved->serial_id, request->serial_id) == 0) ||
              (request->format == 0 && saved->ip_type == request->ip_type &&
               strcmp(saved->ip, request->ip) == 0 &&
               strcmp(saved->port, request->port) == 0))) {
+            // Refresh metadata such as the latest pinned address without
+            // changing the stable target ID.
+            targets[i].request = *request;
             return targets[i].id;
         }
     }
     unsigned int id = automation_allocate_target_id();
+    if (id == 0) {
+        return 0;
+    }
     size_t slot = (id - 1) % AUTOMATION_TARGET_CAPACITY;
     targets[slot].id = id;
     targets[slot].request = *request;
     return id;
 }
 
-static void
+static int
 automation_push_target(lua_State *state, const request_t *request) {
+    unsigned int id = automation_store_target(request);
+    if (id == 0) {
+        return -1;
+    }
     lua_newtable(state);
-    lua_pushinteger(state, automation_store_target(request));
+    lua_pushinteger(state, id);
     lua_setfield(state, -2, "id");
+    return 0;
+}
+
+static int
+automation_global_log_allowed(size_t length) {
+    int64_t now_ms = 0;
+    if (automation_now_ms(&now_ms) != 0) {
+        now_ms = global_log_window_start_ms;
+    }
+    if (!global_log_window_ready || now_ms < global_log_window_start_ms ||
+        now_ms - global_log_window_start_ms >=
+            AUTOMATION_GLOBAL_LOG_WINDOW_MS) {
+        global_log_window_ready = 1;
+        global_log_window_start_ms = now_ms;
+        global_log_lines = 0;
+        global_log_bytes = 0;
+        global_log_quota_notified = 0;
+    }
+    if (global_log_lines >= AUTOMATION_GLOBAL_LOG_LINE_QUOTA ||
+        length > AUTOMATION_GLOBAL_LOG_BYTE_QUOTA ||
+        global_log_bytes > AUTOMATION_GLOBAL_LOG_BYTE_QUOTA - length) {
+        if (!global_log_quota_notified) {
+            global_log_quota_notified = 1;
+            flog(NULL,
+                 "automation: global log rate limit exceeded; further "
+                 "messages dropped\n");
+        }
+        return 0;
+    }
+    global_log_lines++;
+    global_log_bytes += length;
+    return 1;
 }
 
 static int
@@ -941,14 +1062,20 @@ lua_gateway_log(lua_State *state) {
         callback_log_bytes + safe_length > AUTOMATION_LOG_BYTE_QUOTA) {
         if (!callback_log_quota_notified) {
             callback_log_quota_notified = 1;
-            flog(logfile,
-                 "automation: log quota exceeded; further messages dropped\n");
+            static const char notice[] =
+                "automation: log quota exceeded; further messages dropped\n";
+            if (automation_global_log_allowed(sizeof(notice) - 1)) {
+                flog(NULL, "%s", notice);
+            }
         }
+        return 0;
+    }
+    if (!automation_global_log_allowed(safe_length)) {
         return 0;
     }
     callback_log_lines++;
     callback_log_bytes += safe_length;
-    flog(logfile, "automation: %s\n", safe_message);
+    flog(NULL, "automation: %s\n", safe_message);
     return 0;
 }
 
@@ -1217,16 +1344,16 @@ automation_call_interceptor(const char *handler,
 }
 
 static modbus_t *
-automation_modbus_new_rtu(const request_t *request) {
+automation_modbus_new_rtu(const request_t *request, const char *device) {
 #ifdef HAVE_MODBUS_RTU_FLOW_CONTROL
-    return modbus_new_rtu(request->serial_device,
+    return modbus_new_rtu(device,
                           request->serial_baud,
                           request->serial_parity,
                           request->serial_data_bits,
                           request->serial_stop_bits,
                           0);
 #else
-    return modbus_new_rtu(request->serial_device,
+    return modbus_new_rtu(device,
                           request->serial_baud,
                           request->serial_parity,
                           request->serial_data_bits,
@@ -1339,58 +1466,64 @@ automation_open_modbus(request_t *request,
         return NULL;
     }
 
-    modbus_t *ctx = request->format == 1
-                        ? automation_modbus_new_rtu(request)
-                        : modbus_new_tcp_pi(request->ip, request->port);
-    if (ctx == NULL) {
-        return NULL;
+    // Keep only the numeric target selected by the matching hostname filter;
+    // never fall back to re-resolving the user-supplied hostname here.
+    if (request->format == 0) {
+        if (request->ip_type == IP_TYPE_HOSTNAME &&
+            filter_request.resolved_ip[0] == '\0') {
+            return NULL;
+        }
+        memcpy(request->resolved_ip,
+               filter_request.resolved_ip,
+               sizeof(request->resolved_ip));
+        request->resolved_ip_type = filter_request.resolved_ip_type;
     }
-    if (modbus_set_slave(ctx, request->slave_id) == -1 ||
-        request_is_shutting_down() ||
-        automation_update_response_timeout(ctx, timeout_ms) != 0) {
-        modbus_free(ctx);
-        return NULL;
-    }
+
     // Bound the transport lock wait by the callback deadline and request
     // helper timeout, then re-check the deadline, shutdown state, and response
-    // timeout after acquiring the lock. Remaining limitation: name resolution
-    // and modbus_connect() itself are not cancellable and may still block past
-    // the deadline.
+    // timeout after acquiring the lock. Remaining limitation: modbus_connect()
+    // itself is not cancellable and may still block past the deadline.
     unsigned int lock_timeout_ms = 0;
     int64_t lock_start_ms = 0;
     if (automation_deadline_remaining_ms(&lock_timeout_ms) != 0 ||
         automation_now_ms(&lock_start_ms) != 0) {
-        modbus_free(ctx);
         return NULL;
     }
     if (lock_timeout_ms > timeout_ms) {
         lock_timeout_ms = timeout_ms;
     }
-    if (lock_timeout_ms == 0 ||
+    if (lock_timeout_ms == 0 || request_is_shutting_down() ||
         request_transport_lock_until(request, lock_timeout_ms) != 0) {
-        modbus_free(ctx);
         return NULL;
     }
-    if (request_is_shutting_down() ||
-        automation_update_response_timeout(ctx, timeout_ms) != 0) {
-        automation_release_modbus(request, ctx, serial_lock_fd, 0);
-        return NULL;
-    }
-    if (request->format == 1) {
+
+    modbus_t *ctx = NULL;
+    if (request->format == 0) {
+        const char *target = request->resolved_ip[0] != '\0'
+                                 ? request->resolved_ip
+                                 : request->ip;
+        ctx = modbus_new_tcp_pi(target, request->port);
+        if (ctx == NULL || request_is_shutting_down() ||
+            modbus_set_slave(ctx, request->slave_id) == -1 ||
+            automation_update_response_timeout(ctx, timeout_ms) != 0) {
+            automation_release_modbus(request, ctx, serial_lock_fd, 0);
+            return NULL;
+        }
+    } else {
         int64_t now_ms = 0;
         if (automation_now_ms(&now_ms) != 0) {
-            automation_release_modbus(request, ctx, serial_lock_fd, 0);
+            automation_release_modbus(request, NULL, serial_lock_fd, 0);
             return NULL;
         }
         int64_t lock_deadline_ms = lock_start_ms + (int64_t)lock_timeout_ms;
         if (now_ms >= lock_deadline_ms) {
-            automation_release_modbus(request, ctx, serial_lock_fd, 0);
+            automation_release_modbus(request, NULL, serial_lock_fd, 0);
             return NULL;
         }
         int64_t remaining_lock_ms = lock_deadline_ms - now_ms;
         unsigned int serial_timeout_ms = 0;
         if (automation_deadline_remaining_ms(&serial_timeout_ms) != 0) {
-            automation_release_modbus(request, ctx, serial_lock_fd, 0);
+            automation_release_modbus(request, NULL, serial_lock_fd, 0);
             return NULL;
         }
         if (remaining_lock_ms < (int64_t)serial_timeout_ms) {
@@ -1405,6 +1538,19 @@ automation_open_modbus(request_t *request,
                                        serial_lock_fd,
                                        failure_reason,
                                        sizeof(failure_reason)) != 0) {
+            automation_release_modbus(request, NULL, serial_lock_fd, 0);
+            return NULL;
+        }
+        char serial_path[64];
+        if (request_serial_device_locked_path(
+                *serial_lock_fd, serial_path, sizeof(serial_path)) != 0) {
+            automation_release_modbus(request, NULL, serial_lock_fd, 0);
+            return NULL;
+        }
+        ctx = automation_modbus_new_rtu(request, serial_path);
+        if (ctx == NULL || request_is_shutting_down() ||
+            modbus_set_slave(ctx, request->slave_id) == -1 ||
+            automation_update_response_timeout(ctx, timeout_ms) != 0) {
             automation_release_modbus(request, ctx, serial_lock_fd, 0);
             return NULL;
         }
@@ -1560,6 +1706,29 @@ lua_gateway_write_registers(lua_State *state) {
     return 1;
 }
 
+static uint16_t
+automation_internal_request_timeout(void) {
+    unsigned int timeout = AUTOMATION_DEFAULT_REQUEST_TIMEOUT;
+    if (automation_config != NULL && automation_config->timeout != 0) {
+        timeout = automation_config->timeout;
+    }
+    unsigned int max_timeout = CONFIG_DEFAULT_MAX_REQUEST_TIMEOUT;
+    if (automation_config != NULL &&
+        automation_config->max_request_timeout != 0) {
+        max_timeout = automation_config->max_request_timeout;
+    }
+    if (timeout > max_timeout) {
+        timeout = max_timeout;
+    }
+    if (timeout > CONFIG_MAX_REQUEST_TIMEOUT) {
+        timeout = CONFIG_MAX_REQUEST_TIMEOUT;
+    }
+    if (timeout == 0) {
+        timeout = 1;
+    }
+    return (uint16_t)timeout;
+}
+
 static int
 automation_request_from_target(lua_State *state,
                                int index,
@@ -1581,7 +1750,7 @@ automation_request_from_target(lua_State *state,
     for (size_t i = 0; i < AUTOMATION_TARGET_CAPACITY; i++) {
         if (targets[i].id == id) {
             *request = targets[i].request;
-            request->timeout = automation_config->timeout;
+            request->timeout = automation_internal_request_timeout();
             return 0;
         }
     }
@@ -1654,6 +1823,16 @@ lua_gateway_submit_write_to(lua_State *state) {
         filter_match(config->head, &filter_request) != 0) {
         return automation_push_error(state, "auxiliary write was blocked");
     }
+    if (request.format == 0 && request.ip_type == IP_TYPE_HOSTNAME &&
+        filter_request.resolved_ip[0] == '\0') {
+        return automation_push_error(state, "auxiliary write was blocked");
+    }
+    // Carry the pinned numeric target selected by the filter into the queued
+    // request so the worker never re-resolves the original hostname.
+    request.resolved_ip_type = filter_request.resolved_ip_type;
+    memcpy(request.resolved_ip,
+           filter_request.resolved_ip,
+           sizeof(request.resolved_ip));
     if (request_is_shutting_down()) {
         return automation_push_error(state, "gateway is shutting down");
     }
@@ -1768,8 +1947,17 @@ automation_setup_environment(lua_State *state, void *data) {
         lua_pushstring(state, "dump");
         lua_pushnil(state);
         lua_rawset(state, -3);
-        const char *disabled_string_functions[] = {
-            "find", "match", "gmatch", "gsub", "gfind"};
+        // Binary packing runs in C without instruction hooks and can consume
+        // CPU/memory outside the callback accounting; pattern matching has the
+        // same issue.
+        const char *disabled_string_functions[] = {"find",
+                                                   "match",
+                                                   "gmatch",
+                                                   "gsub",
+                                                   "gfind",
+                                                   "pack",
+                                                   "packsize",
+                                                   "unpack"};
         for (size_t i = 0; i < sizeof(disabled_string_functions) /
                                    sizeof(disabled_string_functions[0]);
              i++) {
@@ -1962,7 +2150,10 @@ automation_emit_operation(lua_State *state, void *data) {
     if (event->request != NULL) {
         automation_push_request_common(state, event->request, 1);
         if (event->include_target) {
-            automation_push_target(state, event->request);
+            if (automation_push_target(state, event->request) != 0) {
+                return luaL_error(state,
+                                  "automation target identifier limit reached");
+            }
             lua_setfield(state, -2, "target");
         }
     }
@@ -1982,7 +2173,7 @@ automation_emit(const char *handler,
     }
     int64_t now;
     if (automation_now_ms(&now) != 0) {
-        flog(logfile, "automation callback failed: clock unavailable\n");
+        flog(NULL, "automation callback failed: clock unavailable\n");
         return -1;
     }
     automation_emit_context_t context = {
@@ -2008,7 +2199,7 @@ automation_intercept_request(const config_t *config,
     }
 
     if (automation_begin_budget_chain() != 0) {
-        flog(logfile, "automation interceptor failed: clock unavailable\n");
+        flog(NULL, "automation interceptor failed: clock unavailable\n");
         return -1;
     }
     const char *phase =
@@ -2044,6 +2235,7 @@ automation_init(const char *script_path) {
     last_timer_ms = 0;
     memset(targets, 0, sizeof(targets));
     next_target_id = 1;
+    automation_reset_global_log_limiter();
 
     if (script_path == NULL || script_path[0] == '\0') {
         return 0;
@@ -2075,7 +2267,7 @@ automation_init(const char *script_path) {
                                 &script,
                                 0) != 0 ||
         !script.loaded) {
-        flog(logfile, "unable to load automation script '%s'\n", script_path);
+        flog(NULL, "unable to load automation script '%s'\n", script_path);
         automation_shutdown();
         return -1;
     }
@@ -2099,10 +2291,12 @@ automation_shutdown(void) {
     protected_trampoline_ref = -1;
     instruction_budget = 0;
     instruction_exhausted = 0;
+    deadline_exhausted = 0;
     callback_deadline_ms = 0;
     callback_log_lines = 0;
     callback_log_bytes = 0;
     callback_log_quota_notified = 0;
+    automation_reset_global_log_limiter();
     callback_submissions = 0;
     callback_chain_depth = 0;
     in_internal_write_callback = 0;
@@ -2169,7 +2363,7 @@ automation_queue_modbus_result(const request_t *request,
             }
             pthread_mutex_unlock(&event_queue_mutex);
         }
-        flog(logfile,
+        flog(NULL,
              "%s\n",
              request->internal ? "unable to queue internal Modbus result"
                                : "unable to queue Modbus result");
@@ -2201,7 +2395,7 @@ automation_queue_modbus_result(const request_t *request,
             AUTOMATION_MAX_PENDING_INTERNAL_RESULTS) {
             pthread_mutex_unlock(&event_queue_mutex);
             free(event);
-            flog(logfile, "automation internal event queue full\n");
+            flog(NULL, "automation internal event queue full\n");
             return;
         }
         if (internal_event_queue_tail == NULL) {
@@ -2217,7 +2411,7 @@ automation_queue_modbus_result(const request_t *request,
     if (event_queue_count >= AUTOMATION_MAX_PENDING_RESULTS) {
         pthread_mutex_unlock(&event_queue_mutex);
         free(event);
-        flog(logfile, "automation event queue full\n");
+        flog(NULL, "automation event queue full\n");
         mqtt_reply_error(request->mosq,
                          request->response_topic,
                          request->cookie,
@@ -2240,7 +2434,7 @@ automation_queue_modbus_result(const request_t *request,
 static int
 automation_emit_after_request(request_t *request) {
     if (automation_begin_budget_chain() != 0) {
-        flog(logfile, "automation after-hook failed: clock unavailable\n");
+        flog(NULL, "automation after-hook failed: clock unavailable\n");
         return -1;
     }
     int result = 0;
@@ -2263,7 +2457,7 @@ automation_emit_after_request(request_t *request) {
         if (automation_call_interceptor(
                 handlers[i], request, ignored_reason, sizeof(ignored_reason)) !=
             0) {
-            flog(logfile, "automation after-hook rejected result\n");
+            flog(NULL, "automation after-hook rejected result\n");
             result = -1;
         }
     }
@@ -2435,12 +2629,16 @@ int
 automation_emit_timer(void) {
     int64_t now;
     if (automation_now_ms(&now) != 0) {
-        flog(logfile, "automation timer callback failed: clock unavailable\n");
+        flog(NULL, "automation timer callback failed: clock unavailable\n");
         return -1;
     }
     if (now - last_timer_ms < 1000) {
         return 0;
     }
-    last_timer_ms = now;
-    return automation_emit("on_timer", "timer", NULL, NULL, 0, 0);
+    int result = automation_emit("on_timer", "timer", NULL, NULL, 0, 0);
+    // Anchor the next timer window to when the callback finished so a slow
+    // callback does not immediately retrigger on the next scheduler tick.
+    int64_t finished = 0;
+    last_timer_ms = automation_now_ms(&finished) == 0 ? finished : now;
+    return result;
 }

@@ -777,3 +777,97 @@ test_filter_match_hostname_requires_pinned_address(void) {
 
     filter_free(&filter);
 }
+
+void
+test_filter_match_clears_resolved_ip_unconditionally(void) {
+    filter_t *serial_filter = filter_new();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(serial_filter);
+    serial_filter->applies_serial = 1;
+    strncpy(serial_filter->serial_id,
+            "ttyusb0",
+            sizeof(serial_filter->serial_id) - 1);
+    serial_filter->slave_id = 3;
+    serial_filter->function_code = 3;
+    serial_filter->register_address_min = 0;
+    serial_filter->register_address_max = 10;
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 1;
+    strncpy(request.serial_id, "ttyusb0", sizeof(request.serial_id) - 1);
+    request.slave_id = 3;
+    request.function = 3;
+    request.register_addr = 5;
+    request.register_count = 1;
+    strncpy(
+        request.resolved_ip, "203.0.113.9", sizeof(request.resolved_ip) - 1);
+    request.resolved_ip_type = IP_TYPE_IPV4;
+
+    CU_ASSERT_EQUAL(filter_match(serial_filter, &request), 0);
+    CU_ASSERT_EQUAL(request.resolved_ip[0], '\0');
+    CU_ASSERT_EQUAL(request.resolved_ip_type, 0);
+
+    strncpy(
+        request.resolved_ip, "203.0.113.9", sizeof(request.resolved_ip) - 1);
+    request.resolved_ip_type = IP_TYPE_IPV4;
+    strncpy(request.serial_id, "ttyusb1", sizeof(request.serial_id) - 1);
+    CU_ASSERT_EQUAL(filter_match(serial_filter, &request), -1);
+    CU_ASSERT_EQUAL(request.resolved_ip[0], '\0');
+    CU_ASSERT_EQUAL(request.resolved_ip_type, 0);
+
+    strncpy(request.serial_id, "ttyusb0", sizeof(request.serial_id) - 1);
+    strncpy(
+        request.resolved_ip, "203.0.113.9", sizeof(request.resolved_ip) - 1);
+    request.resolved_ip_type = IP_TYPE_IPV6;
+    request.format = 2;
+    CU_ASSERT_EQUAL(filter_match(serial_filter, &request), -1);
+    CU_ASSERT_EQUAL(request.resolved_ip[0], '\0');
+    CU_ASSERT_EQUAL(request.resolved_ip_type, 0);
+
+    strncpy(
+        request.resolved_ip, "203.0.113.9", sizeof(request.resolved_ip) - 1);
+    request.resolved_ip_type = IP_TYPE_IPV4;
+    CU_ASSERT_EQUAL(filter_match(NULL, &request), -1);
+    CU_ASSERT_EQUAL(request.resolved_ip[0], '\0');
+    CU_ASSERT_EQUAL(request.resolved_ip_type, 0);
+
+    strncpy(
+        request.resolved_ip, "203.0.113.9", sizeof(request.resolved_ip) - 1);
+    request.resolved_ip_type = IP_TYPE_IPV4;
+    CU_ASSERT_EQUAL(filter_match_one(NULL, &request), -1);
+    CU_ASSERT_EQUAL(request.resolved_ip[0], '\0');
+    CU_ASSERT_EQUAL(request.resolved_ip_type, 0);
+
+    filter_t *tcp_filter = filter_new();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(tcp_filter);
+    CU_ASSERT_EQUAL(
+        ip_cidr_to_in6("::ffff:192.168.1.0/120", &tcp_filter->iprange), 0);
+    tcp_filter->applies_tcp = 1;
+    tcp_filter->has_ip_range = 1;
+    tcp_filter->has_port_range = 1;
+    tcp_filter->port_min = 502;
+    tcp_filter->port_max = 502;
+    tcp_filter->slave_id = 1;
+    tcp_filter->function_code = 3;
+    tcp_filter->register_address_min = 0;
+    tcp_filter->register_address_max = 10;
+
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_IPV4;
+    strncpy(request.ip, "192.168.1.42", sizeof(request.ip) - 1);
+    strncpy(request.port, "502", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 1;
+    request.register_count = 1;
+    strncpy(
+        request.resolved_ip, "203.0.113.9", sizeof(request.resolved_ip) - 1);
+    request.resolved_ip_type = IP_TYPE_IPV4;
+    CU_ASSERT_EQUAL(filter_match_one(tcp_filter, &request), 0);
+    CU_ASSERT_EQUAL(request.resolved_ip[0], '\0');
+    CU_ASSERT_EQUAL(request.resolved_ip_type, 0);
+
+    filter_free(&tcp_filter);
+    filter_free(&serial_filter);
+}

@@ -2,10 +2,13 @@
 #include "config.h"
 #endif
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #ifdef HAVE_LUA_AUTOMATION
@@ -1158,6 +1161,7 @@ test_mqtt_transport_lock_until_api(void) {
             "/dev/ttyUSB0",
             sizeof(request.serial_device) - 1);
     CU_ASSERT_EQUAL(request_transport_lock_until(&request, 10), 0);
+    request_transport_unlock(&request);
 }
 
 void
@@ -1472,7 +1476,7 @@ test_mqtt_publish_callbacks_log_failures(void) {
     // Successful v3/v5 completions and null obj/config must not log or crash.
     mqtt_publish_callback(NULL, NULL, 5);
 #if defined(LIBMOSQUITTO_VERSION_NUMBER) &&                                    \
-    LIBMOSQUITTO_VERSION_NUMBER >= 1060000
+    LIBMOSQUITTO_VERSION_NUMBER >= 1006000
     mqtt_publish_v5_callback(NULL, NULL, 6, 0x00, NULL);
     mqtt_publish_v5_callback(NULL, NULL, 7, 0x10, NULL);
     mqtt_publish_v5_callback(NULL, NULL, 8, 0x87, NULL);
@@ -1480,7 +1484,7 @@ test_mqtt_publish_callbacks_log_failures(void) {
     close_logfile();
 
 #if defined(LIBMOSQUITTO_VERSION_NUMBER) &&                                    \
-    LIBMOSQUITTO_VERSION_NUMBER >= 1060000
+    LIBMOSQUITTO_VERSION_NUMBER >= 1006000
     CU_ASSERT_TRUE(file_contains_text(log_path, "MQTT publish failed"));
     CU_ASSERT_TRUE(file_contains_text(log_path, "mid=8"));
     CU_ASSERT_TRUE(file_contains_text(log_path, "0x87"));
@@ -1586,7 +1590,7 @@ test_mqtt_register_publish_callbacks_selects_version(void) {
     CU_ASSERT_EQUAL(mqtt_register_publish_callbacks(dummy, MQTT_PROTOCOL_V5),
                     0);
 #if defined(LIBMOSQUITTO_VERSION_NUMBER) &&                                    \
-    LIBMOSQUITTO_VERSION_NUMBER >= 1060000
+    LIBMOSQUITTO_VERSION_NUMBER >= 1006000
     CU_ASSERT_EQUAL(mqtt_test_publish_callback_set_count(), 0);
     CU_ASSERT_EQUAL(mqtt_test_publish_v5_callback_set_count(), 1);
 #else
@@ -1662,6 +1666,118 @@ test_mqtt_hostname_filter_records_resolved_ip(void) {
     free(captured);
     mqtt_test_release_captured_request();
     filter_free(&config.head);
+}
+
+void
+test_log_chown_uses_open_descriptor(void) {
+    silence_logs();
+
+    char log_path[] = "/tmp/openmmg-log-chown-XXXXXX";
+    int log_fd = mkstemp(log_path);
+    CU_ASSERT_NOT_EQUAL_FATAL(log_fd, -1);
+    close(log_fd);
+    CU_ASSERT_EQUAL_FATAL(set_logfile(log_path), 0);
+
+    int managed_fd = fileno(logfile);
+    CU_ASSERT_NOT_EQUAL_FATAL(managed_fd, -1);
+    struct stat before;
+    CU_ASSERT_EQUAL(fstat(managed_fd, &before), 0);
+
+    // Replace the pathname after opening; ownership transfer must use the open
+    // descriptor rather than resolving the path again.
+    char moved_path[sizeof(log_path) + 8];
+    int written = snprintf(moved_path, sizeof(moved_path), "%s.old", log_path);
+    CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(moved_path));
+    CU_ASSERT_EQUAL(rename(log_path, moved_path), 0);
+    int replacement =
+        open(log_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    CU_ASSERT_NOT_EQUAL_FATAL(replacement, -1);
+    close(replacement);
+
+    CU_ASSERT_EQUAL(log_chown(geteuid(), getegid()), 0);
+    struct stat after_fd;
+    struct stat replacement_stat;
+    CU_ASSERT_EQUAL(fstat(managed_fd, &after_fd), 0);
+    CU_ASSERT_EQUAL(stat(log_path, &replacement_stat), 0);
+    CU_ASSERT_EQUAL(after_fd.st_ino, before.st_ino);
+    CU_ASSERT_EQUAL(after_fd.st_uid, geteuid());
+    CU_ASSERT_EQUAL(after_fd.st_gid, getegid());
+    CU_ASSERT_NOT_EQUAL(replacement_stat.st_ino, before.st_ino);
+
+    close_logfile();
+    unlink(log_path);
+    unlink(moved_path);
+    silence_logs();
+}
+
+void
+test_log_chown_requires_managed_logfile(void) {
+    close_logfile();
+    errno = 0;
+    CU_ASSERT_EQUAL(log_chown(geteuid(), getegid()), -1);
+    CU_ASSERT_EQUAL(errno, EINVAL);
+    silence_logs();
+}
+
+void
+test_log_rejects_special_and_linked_files(void) {
+    silence_logs();
+
+    char fifo_path[] = "/tmp/openmmg-log-fifo-XXXXXX";
+    int fifo_seed = mkstemp(fifo_path);
+    CU_ASSERT_NOT_EQUAL_FATAL(fifo_seed, -1);
+    close(fifo_seed);
+    CU_ASSERT_EQUAL(unlink(fifo_path), 0);
+    CU_ASSERT_EQUAL(mkfifo(fifo_path, 0600), 0);
+    CU_ASSERT_NOT_EQUAL(set_logfile(fifo_path), 0);
+    unlink(fifo_path);
+
+    // Only /dev/null is accepted among character devices.
+    CU_ASSERT_NOT_EQUAL(set_logfile("/dev/zero"), 0);
+    CU_ASSERT_EQUAL(set_logfile("/dev/null"), 0);
+    close_logfile();
+
+    char path[] = "/tmp/openmmg-log-link-XXXXXX";
+    int fd = mkstemp(path);
+    CU_ASSERT_NOT_EQUAL_FATAL(fd, -1);
+    close(fd);
+    char link_path[sizeof(path) + 8];
+    int written = snprintf(link_path, sizeof(link_path), "%s.link", path);
+    CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(link_path));
+    CU_ASSERT_EQUAL(link(path, link_path), 0);
+    CU_ASSERT_NOT_EQUAL(set_logfile(path), 0);
+    unlink(path);
+    unlink(link_path);
+
+    silence_logs();
+}
+
+void
+test_log_reopen_after_fd_chown(void) {
+    silence_logs();
+
+    char log_path[] = "/tmp/openmmg-log-rotate-chown-XXXXXX";
+    int log_fd = mkstemp(log_path);
+    CU_ASSERT_NOT_EQUAL_FATAL(log_fd, -1);
+    close(log_fd);
+    CU_ASSERT_EQUAL_FATAL(set_logfile(log_path), 0);
+    CU_ASSERT_EQUAL(log_chown(geteuid(), getegid()), 0);
+    flog(logfile, "before chowned rotation\n");
+
+    char rotated_path[sizeof(log_path) + 8];
+    int written =
+        snprintf(rotated_path, sizeof(rotated_path), "%s.old", log_path);
+    CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(rotated_path));
+    CU_ASSERT_EQUAL(rename(log_path, rotated_path), 0);
+    CU_ASSERT_EQUAL(log_reopen(), 0);
+    flog(logfile, "after chowned rotation\n");
+    close_logfile();
+
+    CU_ASSERT_TRUE(file_contains_text(rotated_path, "before chowned rotation"));
+    CU_ASSERT_TRUE(file_contains_text(log_path, "after chowned rotation"));
+    unlink(log_path);
+    unlink(rotated_path);
+    silence_logs();
 }
 
 void

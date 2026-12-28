@@ -27,6 +27,7 @@ void test_filter_match_tcp_requires_port_range(void);
 void test_filter_match_tcp_fail_closed_without_selector(void);
 void test_filter_match_hostname_pinned_selection(void);
 void test_filter_match_hostname_requires_pinned_address(void);
+void test_filter_match_clears_resolved_ip_unconditionally(void);
 void test_multiple_filters_match(void);
 void test_clear_filters(void);
 
@@ -80,6 +81,11 @@ void test_validate_config_filter_programmatic_targets(void);
 void test_config_tls_version_options(void);
 void test_validate_config_hostname_pinning(void);
 void test_validate_config_rejects_unresolvable_hostname(void);
+void test_validate_config_hostname_resolution_cache_slices(void);
+void test_validate_config_rejects_unresolvable_hostname_slices(void);
+void test_validate_config_programmatic_tls_version(void);
+void test_validate_config_rejects_nonterminated_strings(void);
+void test_config_rejects_scoped_or_linklocal_ipv6_pinned(void);
 
 void test_trim_functions(void);
 
@@ -118,6 +124,10 @@ void test_mqtt_publish_error_log_visibility(void);
 void test_mqtt_request_timeout_limit(void);
 void test_log_reopen_stale_stream_after_many_rotations(void);
 void test_log_reopen_pointer_reuse_does_not_misroute(void);
+void test_log_chown_uses_open_descriptor(void);
+void test_log_chown_requires_managed_logfile(void);
+void test_log_rejects_special_and_linked_files(void);
+void test_log_reopen_after_fd_chown(void);
 void test_mqtt_single_disconnect_event_per_failure(void);
 void test_mqtt_hostname_filter_records_resolved_ip(void);
 void test_mqtt_hostname_filter_without_pinned_blocks(void);
@@ -160,6 +170,12 @@ void test_automation_legacy_strict_integer_parsing(void);
 void test_automation_chain_aggregate_deadline(void);
 void test_automation_rejects_fifo_script(void);
 void test_automation_script_size_limit_boundary(void);
+void test_automation_submit_write_timeout_bounded(void);
+void test_automation_table_concat_instruction_budget(void);
+void test_automation_internal_log_flood_bounded(void);
+void test_automation_helper_uses_pinned_address(void);
+void test_automation_tcp_target_pins_resolved_ip(void);
+void test_automation_lua_deadline_exhaustion(void);
 #else
 void test_automation_disabled(void);
 void test_automation_disabled_delivers_results(void);

@@ -63,6 +63,9 @@ main(void) {
     CU_add_test(suite2,
                 "test_filter_match_hostname_requires_pinned_address",
                 test_filter_match_hostname_requires_pinned_address);
+    CU_add_test(suite2,
+                "test_filter_match_clears_resolved_ip_unconditionally",
+                test_filter_match_clears_resolved_ip_unconditionally);
     CU_add_test(
         suite2, "test_multiple_filters_match", test_multiple_filters_match);
 
@@ -205,6 +208,21 @@ main(void) {
     CU_add_test(suite3,
                 "test_validate_config_rejects_unresolvable_hostname",
                 test_validate_config_rejects_unresolvable_hostname);
+    CU_add_test(suite3,
+                "test_validate_config_hostname_resolution_cache_slices",
+                test_validate_config_hostname_resolution_cache_slices);
+    CU_add_test(suite3,
+                "test_validate_config_rejects_unresolvable_hostname_slices",
+                test_validate_config_rejects_unresolvable_hostname_slices);
+    CU_add_test(suite3,
+                "test_validate_config_programmatic_tls_version",
+                test_validate_config_programmatic_tls_version);
+    CU_add_test(suite3,
+                "test_validate_config_rejects_nonterminated_strings",
+                test_validate_config_rejects_nonterminated_strings);
+    CU_add_test(suite3,
+                "test_config_rejects_scoped_or_linklocal_ipv6_pinned",
+                test_config_rejects_scoped_or_linklocal_ipv6_pinned);
 
     CU_pSuite suite4 = CU_add_suite("Trim functions", NULL, NULL);
     CU_add_test(suite4, "test_trim_functions", test_trim_functions);
@@ -320,6 +338,18 @@ main(void) {
     CU_add_test(suite5,
                 "test_mqtt_hostname_filter_without_pinned_blocks",
                 test_mqtt_hostname_filter_without_pinned_blocks);
+    CU_add_test(suite5,
+                "test_log_chown_uses_open_descriptor",
+                test_log_chown_uses_open_descriptor);
+    CU_add_test(suite5,
+                "test_log_chown_requires_managed_logfile",
+                test_log_chown_requires_managed_logfile);
+    CU_add_test(suite5,
+                "test_log_rejects_special_and_linked_files",
+                test_log_rejects_special_and_linked_files);
+    CU_add_test(suite5,
+                "test_log_reopen_after_fd_chown",
+                test_log_reopen_after_fd_chown);
 
 #ifdef HAVE_LUA_AUTOMATION
     CU_pSuite suite6 = CU_add_suite("Automation", NULL, NULL);
@@ -430,6 +460,24 @@ main(void) {
     CU_add_test(suite6,
                 "test_automation_script_size_limit_boundary",
                 test_automation_script_size_limit_boundary);
+    CU_add_test(suite6,
+                "test_automation_submit_write_timeout_bounded",
+                test_automation_submit_write_timeout_bounded);
+    CU_add_test(suite6,
+                "test_automation_table_concat_instruction_budget",
+                test_automation_table_concat_instruction_budget);
+    CU_add_test(suite6,
+                "test_automation_internal_log_flood_bounded",
+                test_automation_internal_log_flood_bounded);
+    CU_add_test(suite6,
+                "test_automation_helper_uses_pinned_address",
+                test_automation_helper_uses_pinned_address);
+    CU_add_test(suite6,
+                "test_automation_tcp_target_pins_resolved_ip",
+                test_automation_tcp_target_pins_resolved_ip);
+    CU_add_test(suite6,
+                "test_automation_lua_deadline_exhaustion",
+                test_automation_lua_deadline_exhaustion);
 #else
     CU_pSuite suite6 = CU_add_suite("Automation disabled", NULL, NULL);
     CU_add_test(suite6, "test_automation_disabled", test_automation_disabled);

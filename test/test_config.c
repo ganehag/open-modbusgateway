@@ -2806,3 +2806,211 @@ test_validate_config_rejects_unresolvable_hostname(void) {
     CU_ASSERT_EQUAL(request.resolved_ip[0], '\0');
     config_free_lists(&config);
 }
+
+void
+test_validate_config_hostname_resolution_cache_slices(void) {
+    config_t config;
+    init_minimal_valid_config(&config);
+    CU_ASSERT_EQUAL(parse_config_text("config rule\n"
+                                      "    option ip 'localhost'\n"
+                                      "    option port '502,503'\n"
+                                      "    option slave_id '1'\n"
+                                      "    option function '3'\n"
+                                      "    option register_address '1-2,3-4'\n"
+                                      "config rule\n"
+                                      "    option ip 'LOCALHOST'\n"
+                                      "    option port '504'\n"
+                                      "    option slave_id '1'\n"
+                                      "    option function '3'\n"
+                                      "    option register_address '1-2'\n",
+                                      &config),
+                    0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head->next);
+
+    for (filter_t *filter = config.head->next; filter != NULL;
+         filter = filter->next) {
+        filter->pinned_address_count = 1;
+        memset(filter->pinned_addresses, 0, sizeof(filter->pinned_addresses));
+        strncpy(filter->pinned_addresses[0],
+                "203.0.113.99",
+                sizeof(filter->pinned_addresses[0]) - 1);
+        memset(filter->pinned_address_types,
+               0,
+               sizeof(filter->pinned_address_types));
+        filter->pinned_address_types[0] = IP_TYPE_IPV4;
+    }
+
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    filter_t *first = config.head;
+    CU_ASSERT_TRUE(first->pinned_address_count > 0);
+    CU_ASSERT_TRUE(first->pinned_address_count <= FILTER_MAX_PINNED_ADDRESSES);
+
+    for (filter_t *filter = config.head->next; filter != NULL;
+         filter = filter->next) {
+        CU_ASSERT_EQUAL(filter->pinned_address_count,
+                        first->pinned_address_count);
+        CU_ASSERT_EQUAL(memcmp(filter->pinned_addresses,
+                               first->pinned_addresses,
+                               sizeof(first->pinned_addresses)),
+                        0);
+        CU_ASSERT_EQUAL(memcmp(filter->pinned_address_types,
+                               first->pinned_address_types,
+                               sizeof(first->pinned_address_types)),
+                        0);
+    }
+
+    filter_t *port_504 = first;
+    while (port_504 != NULL && port_504->port_min != 504) {
+        port_504 = port_504->next;
+    }
+    CU_ASSERT_PTR_NOT_NULL_FATAL(port_504);
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_HOSTNAME;
+    strncpy(request.ip, "localhost", sizeof(request.ip) - 1);
+    strncpy(request.port, "504", sizeof(request.port) - 1);
+    request.slave_id = 1;
+    request.function = 3;
+    request.register_addr = 2;
+    request.register_count = 1;
+    CU_ASSERT_EQUAL(filter_match(port_504, &request), 0);
+    CU_ASSERT_STRING_EQUAL(request.resolved_ip, first->pinned_addresses[0]);
+    CU_ASSERT_EQUAL(request.resolved_ip_type, first->pinned_address_types[0]);
+    config_free_lists(&config);
+}
+
+void
+test_validate_config_rejects_unresolvable_hostname_slices(void) {
+    config_t config;
+    init_minimal_valid_config(&config);
+    CU_ASSERT_EQUAL(
+        parse_config_text("config rule\n"
+                          "    option ip 'does-not-resolve.invalid'\n"
+                          "    option port '502,503'\n"
+                          "    option slave_id '1'\n"
+                          "    option function '3'\n"
+                          "    option register_address '1-2,3-4'\n",
+                          &config),
+        0);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(config.head->next);
+
+    CU_ASSERT_EQUAL(validate_config(&config),
+                    CONFIG_PARSER_ERROR_HOSTNAME_RESOLUTION);
+    for (filter_t *filter = config.head; filter != NULL;
+         filter = filter->next) {
+        CU_ASSERT_EQUAL(filter->pinned_address_count, 0);
+    }
+    config_free_lists(&config);
+}
+
+void
+test_validate_config_programmatic_tls_version(void) {
+    config_t config;
+    init_minimal_valid_config(&config);
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    strncpy(config.tls_version, "tlsv1.2", sizeof(config.tls_version) - 1);
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    memset(config.tls_version, 0, sizeof(config.tls_version));
+    strncpy(config.tls_version, "tlsv1.3", sizeof(config.tls_version) - 1);
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    const char *invalid_versions[] = {
+        "tlsv1.0", "tlsv1.1", "sslv3", "TLSv1.2", "tlsv1.2x"};
+    for (size_t i = 0;
+         i < sizeof(invalid_versions) / sizeof(invalid_versions[0]);
+         i++) {
+        memset(config.tls_version, 0, sizeof(config.tls_version));
+        strncpy(config.tls_version,
+                invalid_versions[i],
+                sizeof(config.tls_version) - 1);
+        CU_ASSERT_EQUAL(validate_config(&config),
+                        CONFIG_PARSER_ERROR_INVALID_TLS_VERSION);
+    }
+
+    memset(config.tls_version, 't', sizeof(config.tls_version));
+    CU_ASSERT_EQUAL(validate_config(&config),
+                    CONFIG_PARSER_ERROR_INVALID_TLS_VERSION);
+}
+
+void
+test_validate_config_rejects_nonterminated_strings(void) {
+    config_t config;
+    init_minimal_valid_config(&config);
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    memset(config.host, 'h', sizeof(config.host));
+    CU_ASSERT_EQUAL(validate_config(&config), -3);
+    init_minimal_valid_config(&config);
+
+    memset(config.client_id, 'c', sizeof(config.client_id));
+    CU_ASSERT_EQUAL(validate_config(&config), -5);
+    init_minimal_valid_config(&config);
+
+    memset(config.username, 'u', sizeof(config.username));
+    CU_ASSERT_EQUAL(validate_config(&config), -10);
+    init_minimal_valid_config(&config);
+
+    memset(config.password, 'p', sizeof(config.password));
+    CU_ASSERT_EQUAL(validate_config(&config), -10);
+    init_minimal_valid_config(&config);
+
+    memset(config.ca_cert_path, 'c', sizeof(config.ca_cert_path));
+    CU_ASSERT_EQUAL(validate_config(&config), -7);
+    init_minimal_valid_config(&config);
+
+    memset(config.cert_path, 'c', sizeof(config.cert_path));
+    CU_ASSERT_EQUAL(validate_config(&config), -7);
+    init_minimal_valid_config(&config);
+
+    memset(config.key_path, 'k', sizeof(config.key_path));
+    CU_ASSERT_EQUAL(validate_config(&config), -7);
+    init_minimal_valid_config(&config);
+
+    memset(config.request_topic, 'r', sizeof(config.request_topic));
+    CU_ASSERT_EQUAL(validate_config(&config), -8);
+    init_minimal_valid_config(&config);
+
+    memset(config.response_topic, 'r', sizeof(config.response_topic));
+    CU_ASSERT_EQUAL(validate_config(&config), -9);
+    init_minimal_valid_config(&config);
+
+    memset(config.automation_script, 'a', sizeof(config.automation_script));
+    CU_ASSERT_EQUAL(validate_config(&config), CONFIG_PARSER_ERROR);
+    init_minimal_valid_config(&config);
+
+    memset(config.run_as_user, 'u', sizeof(config.run_as_user));
+    CU_ASSERT_EQUAL(validate_config(&config), CONFIG_PARSER_ERROR);
+    init_minimal_valid_config(&config);
+
+    memset(config.run_as_group, 'g', sizeof(config.run_as_group));
+    CU_ASSERT_EQUAL(validate_config(&config), CONFIG_PARSER_ERROR);
+}
+
+void
+test_config_rejects_scoped_or_linklocal_ipv6_pinned(void) {
+    struct in6_addr address;
+    CU_ASSERT_FALSE(is_usable_pinned_ipv6_address(NULL, 0));
+
+    CU_ASSERT_EQUAL(inet_pton(AF_INET6, "fe80::1", &address), 1);
+    CU_ASSERT_FALSE(is_usable_pinned_ipv6_address(&address, 0));
+    CU_ASSERT_FALSE(is_usable_pinned_ipv6_address(&address, 2));
+
+    CU_ASSERT_EQUAL(inet_pton(AF_INET6, "febf::1", &address), 1);
+    CU_ASSERT_FALSE(is_usable_pinned_ipv6_address(&address, 0));
+
+    CU_ASSERT_EQUAL(inet_pton(AF_INET6, "fec0::1", &address), 1);
+    CU_ASSERT_TRUE(is_usable_pinned_ipv6_address(&address, 0));
+
+    CU_ASSERT_EQUAL(inet_pton(AF_INET6, "2001:db8::1", &address), 1);
+    CU_ASSERT_TRUE(is_usable_pinned_ipv6_address(&address, 0));
+    CU_ASSERT_FALSE(is_usable_pinned_ipv6_address(&address, 3));
+
+    CU_ASSERT_EQUAL(inet_pton(AF_INET6, "::1", &address), 1);
+    CU_ASSERT_TRUE(is_usable_pinned_ipv6_address(&address, 0));
+    CU_ASSERT_FALSE(is_usable_pinned_ipv6_address(&address, 1));
+}

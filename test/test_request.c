@@ -872,6 +872,124 @@ modbus_test_server_thread(void *arg) {
 }
 
 void
+test_request_serial_device_lock_pinned_path(void) {
+    char target_a[] = "/tmp/openmmg-lock-pin-a-XXXXXX";
+    int fd_a = mkstemp(target_a);
+    CU_ASSERT_NOT_EQUAL_FATAL(fd_a, -1);
+    close(fd_a);
+
+    char target_b[] = "/tmp/openmmg-lock-pin-b-XXXXXX";
+    int fd_b = mkstemp(target_b);
+    CU_ASSERT_NOT_EQUAL_FATAL(fd_b, -1);
+    close(fd_b);
+
+    char alias_path[sizeof(target_a) + 16];
+    int written =
+        snprintf(alias_path, sizeof(alias_path), "%s.alias", target_a);
+    CU_ASSERT_TRUE_FATAL(written > 0 && (size_t)written < sizeof(alias_path));
+    CU_ASSERT_EQUAL_FATAL(symlink(target_a, alias_path), 0);
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 1;
+    strncpy(
+        request.serial_device, alias_path, sizeof(request.serial_device) - 1);
+
+    int locked_fd = -1;
+    char reason[128] = {0};
+    CU_ASSERT_EQUAL(request_serial_device_lock(
+                        &request, 100, &locked_fd, reason, sizeof(reason)),
+                    0);
+    CU_ASSERT_TRUE_FATAL(locked_fd >= 0);
+
+    int flags = fcntl(locked_fd, F_GETFL);
+    CU_ASSERT_TRUE(flags >= 0);
+    CU_ASSERT_TRUE((flags & O_NONBLOCK) != 0);
+
+    // Retarget the alias after the lock was acquired. The pinned path must
+    // still resolve to the originally locked inode (A), not the new target.
+    CU_ASSERT_EQUAL_FATAL(unlink(alias_path), 0);
+    CU_ASSERT_EQUAL_FATAL(symlink(target_b, alias_path), 0);
+
+    char pinned_path[64] = {0};
+    CU_ASSERT_EQUAL(request_serial_device_locked_path(
+                        locked_fd, pinned_path, sizeof(pinned_path)),
+                    0);
+    CU_ASSERT_TRUE(strncmp(pinned_path, "/proc/self/fd/", 14) == 0);
+
+    struct stat locked_stat;
+    struct stat pinned_stat;
+    CU_ASSERT_EQUAL(fstat(locked_fd, &locked_stat), 0);
+    CU_ASSERT_EQUAL(stat(pinned_path, &pinned_stat), 0);
+    CU_ASSERT_EQUAL(locked_stat.st_dev, pinned_stat.st_dev);
+    CU_ASSERT_EQUAL(locked_stat.st_ino, pinned_stat.st_ino);
+
+    int pinned_fd = open(pinned_path, O_RDWR | O_CLOEXEC);
+    CU_ASSERT_NOT_EQUAL_FATAL(pinned_fd, -1);
+    struct stat opened_stat;
+    CU_ASSERT_EQUAL(fstat(pinned_fd, &opened_stat), 0);
+    CU_ASSERT_EQUAL(opened_stat.st_dev, locked_stat.st_dev);
+    CU_ASSERT_EQUAL(opened_stat.st_ino, locked_stat.st_ino);
+    close(pinned_fd);
+
+    int probe_a = open(target_a, O_RDWR | O_CLOEXEC);
+    CU_ASSERT_NOT_EQUAL_FATAL(probe_a, -1);
+    CU_ASSERT_EQUAL(flock(probe_a, LOCK_EX | LOCK_NB), -1);
+    CU_ASSERT_TRUE(errno == EWOULDBLOCK || errno == EAGAIN);
+    close(probe_a);
+
+    int probe_b = open(target_b, O_RDWR | O_CLOEXEC);
+    CU_ASSERT_NOT_EQUAL_FATAL(probe_b, -1);
+    CU_ASSERT_EQUAL(flock(probe_b, LOCK_EX | LOCK_NB), 0);
+    CU_ASSERT_EQUAL(flock(probe_b, LOCK_UN), 0);
+    close(probe_b);
+
+    request_serial_device_unlock(locked_fd);
+    CU_ASSERT_EQUAL(request_serial_device_locked_path(-1, pinned_path, 1), -1);
+    CU_ASSERT_EQUAL(request_serial_device_locked_path(locked_fd, NULL, 0), -1);
+
+    unlink(alias_path);
+    unlink(target_b);
+    unlink(target_a);
+}
+
+void
+test_handle_request_hostname_requires_resolved_ip(void) {
+    request_t *request = calloc(1, sizeof(*request));
+    CU_ASSERT_PTR_NOT_NULL_FATAL(request);
+    request->format = 0;
+    request->ip_type = IP_TYPE_HOSTNAME;
+    strncpy(request->ip, "unresolved-target.invalid", sizeof(request->ip) - 1);
+    strncpy(request->port, "1502", sizeof(request->port) - 1);
+    request->timeout = 2;
+    request->slave_id = 1;
+    request->function = 3;
+    request->register_addr = 0;
+    request->register_count = 1;
+
+    pthread_mutex_lock(&modbus_result_mutex);
+    modbus_result_recorded = 0;
+    modbus_result_succeeded = 0;
+    modbus_result_first_value = 0;
+    modbus_result_reason[0] = '\0';
+    pthread_mutex_unlock(&modbus_result_mutex);
+
+    int submit_result = request_submit_internal(request);
+    CU_ASSERT_EQUAL(submit_result, 0);
+    if (submit_result != 0) {
+        free(request);
+        return;
+    }
+    CU_ASSERT_EQUAL(request_wait_for_completion(3000), 0);
+
+    pthread_mutex_lock(&modbus_result_mutex);
+    CU_ASSERT_EQUAL(modbus_result_recorded, 1);
+    CU_ASSERT_EQUAL(modbus_result_succeeded, 0);
+    CU_ASSERT_STRING_EQUAL(modbus_result_reason, "unresolved hostname target");
+    pthread_mutex_unlock(&modbus_result_mutex);
+}
+
+void
 test_handle_request_uses_resolved_ip(void) {
     int listener_fd = socket(AF_INET, SOCK_STREAM, 0);
     CU_ASSERT_NOT_EQUAL_FATAL(listener_fd, -1);
@@ -998,6 +1116,9 @@ main(void) {
                 "test_request_serial_device_lock_helper",
                 test_request_serial_device_lock_helper);
     CU_add_test(transport,
+                "test_request_serial_device_lock_pinned_path",
+                test_request_serial_device_lock_pinned_path);
+    CU_add_test(transport,
                 "test_request_transport_lock_waits_for_release",
                 test_request_transport_lock_waits_for_release);
 
@@ -1010,6 +1131,9 @@ main(void) {
     CU_add_test(lifecycle,
                 "test_handle_request_uses_resolved_ip",
                 test_handle_request_uses_resolved_ip);
+    CU_add_test(lifecycle,
+                "test_handle_request_hostname_requires_resolved_ip",
+                test_handle_request_hostname_requires_resolved_ip);
     CU_add_test(lifecycle,
                 "test_request_shutdown_rejects_new_work",
                 test_request_shutdown_rejects_new_work);

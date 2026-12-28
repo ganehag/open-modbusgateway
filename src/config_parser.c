@@ -27,6 +27,7 @@
 #include <netdb.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -275,6 +276,11 @@ copy_config_value(char *destination,
     }
     memcpy(destination, value, length + 1);
     return 0;
+}
+
+static int
+is_nul_terminated(const char *value, size_t capacity) {
+    return value != NULL && memchr(value, '\0', capacity) != NULL;
 }
 
 static int
@@ -1443,6 +1449,7 @@ resolve_filter_hostname(filter_t *filter) {
     memset(ipv6, 0, sizeof(ipv6));
     size_t ipv4_count = 0;
     size_t ipv6_count = 0;
+    int reject_scoped_or_linklocal = 0;
 
     for (const struct addrinfo *entry = result; entry != NULL;
          entry = entry->ai_next) {
@@ -1469,6 +1476,14 @@ resolve_filter_hostname(filter_t *filter) {
             }
             const struct sockaddr_in6 *sin6 =
                 (const struct sockaddr_in6 *)(const void *)entry->ai_addr;
+            if (!is_usable_pinned_ipv6_address(&sin6->sin6_addr,
+                                               sin6->sin6_scope_id)) {
+                // Drop the zone identifier would silently turn a scoped or
+                // link-local target into an unreachable address. Reject the
+                // whole resolution fail-closed instead.
+                reject_scoped_or_linklocal = 1;
+                continue;
+            }
             if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
                 struct in_addr mapped;
                 memcpy(&mapped, &sin6->sin6_addr.s6_addr[12], sizeof(mapped));
@@ -1488,6 +1503,10 @@ resolve_filter_hostname(filter_t *filter) {
         }
     }
     freeaddrinfo(result);
+
+    if (reject_scoped_or_linklocal) {
+        return -1;
+    }
 
     // Keep both families when available, preferring IPv4 as the first
     // connection target and alternating until the bounded set is full.
@@ -1572,11 +1591,90 @@ validate_filter_fields(const filter_t *filter) {
     return 0;
 }
 
+typedef struct {
+    char hostname[254];
+    uint8_t pinned_address_count;
+    char pinned_addresses[FILTER_MAX_PINNED_ADDRESSES]
+                         [FILTER_PINNED_ADDRESS_LEN];
+    uint8_t pinned_address_types[FILTER_MAX_PINNED_ADDRESSES];
+} hostname_resolution_cache_entry_t;
+
+static int
+resolve_filter_hostnames(config_t *config) {
+    hostname_resolution_cache_entry_t *cache = NULL;
+    size_t cache_count = 0;
+    int result = 0;
+
+    for (filter_t *filter = config->head; filter != NULL;
+         filter = filter->next) {
+        if (!filter->applies_tcp || !filter->has_hostname) {
+            continue;
+        }
+        if (cache == NULL) {
+            cache = calloc(CONFIG_MAX_HOSTNAME_CACHE, sizeof(*cache));
+            if (cache == NULL) {
+                result = CONFIG_PARSER_ERROR;
+                goto done;
+            }
+        }
+
+        size_t index = 0;
+        int found = 0;
+        for (; index < cache_count; index++) {
+            if (strcasecmp(cache[index].hostname, filter->hostname) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        if (found) {
+            filter->pinned_address_count = cache[index].pinned_address_count;
+            memcpy(filter->pinned_addresses,
+                   cache[index].pinned_addresses,
+                   sizeof(filter->pinned_addresses));
+            memcpy(filter->pinned_address_types,
+                   cache[index].pinned_address_types,
+                   sizeof(filter->pinned_address_types));
+            continue;
+        }
+
+        if (cache_count >= CONFIG_MAX_HOSTNAME_CACHE) {
+            result = CONFIG_PARSER_ERROR;
+            goto done;
+        }
+        if (resolve_filter_hostname(filter) != 0) {
+            result = CONFIG_PARSER_ERROR_HOSTNAME_RESOLUTION;
+            goto done;
+        }
+        hostname_resolution_cache_entry_t *entry = &cache[cache_count++];
+        memset(entry, 0, sizeof(*entry));
+        memcpy(entry->hostname, filter->hostname, sizeof(entry->hostname));
+        entry->pinned_address_count = filter->pinned_address_count;
+        memcpy(entry->pinned_addresses,
+               filter->pinned_addresses,
+               sizeof(entry->pinned_addresses));
+        memcpy(entry->pinned_address_types,
+               filter->pinned_address_types,
+               sizeof(entry->pinned_address_types));
+    }
+
+done:
+    free(cache);
+    return result;
+}
+
 int
 validate_config(config_t *config) {
     // check if config is NULL
     if (config == NULL) {
         return -1;
+    }
+
+    if (!is_nul_terminated(config->automation_script,
+                           sizeof(config->automation_script)) ||
+        !is_nul_terminated(config->run_as_user, sizeof(config->run_as_user)) ||
+        !is_nul_terminated(config->run_as_group,
+                           sizeof(config->run_as_group))) {
+        return CONFIG_PARSER_ERROR;
     }
 
     if (config->max_request_timeout == 0) {
@@ -1599,6 +1697,9 @@ validate_config(config_t *config) {
         return -17;
     }
 
+    if (!is_nul_terminated(config->host, sizeof(config->host))) {
+        return -3;
+    }
     int valid_ipv4 = is_valid_ipv4(config->host);
     int valid_ipv6 = is_valid_ipv6(config->host);
     int valid_hostname = is_valid_hostname(config->host);
@@ -1620,7 +1721,8 @@ validate_config(config_t *config) {
     }
 
     // ensure client id is not empty
-    if (strlen(config->client_id) == 0) {
+    if (!is_nul_terminated(config->client_id, sizeof(config->client_id)) ||
+        strlen(config->client_id) == 0) {
         return -5;
     }
 
@@ -1629,8 +1731,20 @@ validate_config(config_t *config) {
         return -6;
     }
 
+    if (!is_nul_terminated(config->username, sizeof(config->username)) ||
+        !is_nul_terminated(config->password, sizeof(config->password))) {
+        return -10;
+    }
+
     if (config->password[0] != '\0' && config->username[0] == '\0') {
         return -10;
+    }
+
+    if (!is_nul_terminated(config->ca_cert_path,
+                           sizeof(config->ca_cert_path)) ||
+        !is_nul_terminated(config->cert_path, sizeof(config->cert_path)) ||
+        !is_nul_terminated(config->key_path, sizeof(config->key_path))) {
+        return -7;
     }
 
     // A CA certificate enables server-only TLS. Client credentials are
@@ -1642,11 +1756,24 @@ validate_config(config_t *config) {
         }
     }
 
-    if (!is_valid_mqtt_topic(config->request_topic, 1)) {
+    if (!is_nul_terminated(config->tls_version, sizeof(config->tls_version))) {
+        return CONFIG_PARSER_ERROR_INVALID_TLS_VERSION;
+    }
+    if (config->tls_version[0] != '\0' &&
+        strcmp(config->tls_version, "tlsv1.2") != 0 &&
+        strcmp(config->tls_version, "tlsv1.3") != 0) {
+        return CONFIG_PARSER_ERROR_INVALID_TLS_VERSION;
+    }
+
+    if (!is_nul_terminated(config->request_topic,
+                           sizeof(config->request_topic)) ||
+        !is_valid_mqtt_topic(config->request_topic, 1)) {
         return -8;
     }
 
-    if (!is_valid_mqtt_topic(config->response_topic, 0)) {
+    if (!is_nul_terminated(config->response_topic,
+                           sizeof(config->response_topic)) ||
+        !is_valid_mqtt_topic(config->response_topic, 0)) {
         return -9;
     }
 
@@ -1673,10 +1800,10 @@ validate_config(config_t *config) {
         if (validate_filter_fields(filter) != 0) {
             return -16;
         }
-        if (filter->applies_tcp && filter->has_hostname &&
-            resolve_filter_hostname(filter) != 0) {
-            return CONFIG_PARSER_ERROR_HOSTNAME_RESOLUTION;
-        }
+    }
+    int hostname_error = resolve_filter_hostnames(config);
+    if (hostname_error != 0) {
+        return hostname_error;
     }
     if (validate_serial_rule_references(config) != 0) {
         return -12;
@@ -1738,6 +1865,18 @@ is_valid_ipv6(const char *ip) {
     struct sockaddr_in6 sa;
     int result = inet_pton(AF_INET6, ip, &(sa.sin6_addr));
     return result != 0;
+}
+
+int
+is_usable_pinned_ipv6_address(const struct in6_addr *address,
+                              uint32_t scope_id) {
+    if (address == NULL || scope_id != 0) {
+        return 0;
+    }
+    if (IN6_IS_ADDR_LINKLOCAL(address)) {
+        return 0;
+    }
+    return 1;
 }
 
 int

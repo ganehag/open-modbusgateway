@@ -88,10 +88,8 @@ static int filter_match_serial(filter_t *filter, request_t *request);
 
 static void
 request_clear_resolved_ip(request_t *request) {
-    if (request->format == 0) {
-        request->resolved_ip[0] = '\0';
-        request->resolved_ip_type = 0;
-    }
+    memset(request->resolved_ip, 0, sizeof(request->resolved_ip));
+    request->resolved_ip_type = 0;
 }
 
 static int
@@ -219,7 +217,11 @@ filter_match(filter_t *head, request_t *request) {
 // return 0 on success, -1 on failure
 int
 filter_match_one(filter_t *filter, request_t *request) {
-    if (filter == NULL || request == NULL) {
+    if (request == NULL) {
+        return -1;
+    }
+    request_clear_resolved_ip(request);
+    if (filter == NULL) {
         return -1;
     }
     return filter_match_tcp(filter, request);

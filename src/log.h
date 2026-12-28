@@ -2,6 +2,7 @@
 #define __LOG_H__
 
 #include <stdio.h>
+#include <sys/types.h>
 
 #include "filters.h"
 
@@ -18,6 +19,7 @@ void flog(FILE *stream, const char *format, ...);
 void flog_filter(FILE *stream, filter_t *head);
 int set_logfile(const char *path);
 int log_reopen(void);
+int log_chown(uid_t uid, gid_t gid);
 void close_logfile(void);
 
 #endif

@@ -348,7 +348,7 @@ mosquitto_publish_callback_set(struct mosquitto *mosq,
 }
 
 #if defined(LIBMOSQUITTO_VERSION_NUMBER) &&                                    \
-    LIBMOSQUITTO_VERSION_NUMBER >= 1060000
+    LIBMOSQUITTO_VERSION_NUMBER >= 1006000
 void
 mosquitto_publish_v5_callback_set(
     struct mosquitto *mosq,

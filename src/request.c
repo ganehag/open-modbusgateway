@@ -26,6 +26,7 @@
 #include <limits.h>
 #include <modbus/modbus.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,16 +124,16 @@ request_allow_internal_failure_log(unsigned int *suppressed) {
 }
 
 static modbus_t *
-request_modbus_new_rtu(const request_t *request) {
+request_modbus_new_rtu_path(const request_t *request, const char *device) {
 #ifdef HAVE_MODBUS_RTU_FLOW_CONTROL
-    return modbus_new_rtu(request->serial_device,
+    return modbus_new_rtu(device,
                           request->serial_baud,
                           request->serial_parity,
                           request->serial_data_bits,
                           request->serial_stop_bits,
                           0);
 #else
-    return modbus_new_rtu(request->serial_device,
+    return modbus_new_rtu(device,
                           request->serial_baud,
                           request->serial_parity,
                           request->serial_data_bits,
@@ -337,6 +338,9 @@ request_set_failure_reason(char *failure_reason,
 // Acquire a cross-process advisory exclusive lock on the actual serial device.
 // flock() locks follow the underlying inode, so alias paths resolve to the same
 // lock. The descriptor is kept open for the duration of the Modbus transaction.
+// O_NONBLOCK avoids blocking on a tty without a carrier; libmodbus opens its
+// own descriptor later via request_serial_device_locked_path() so a symlink
+// retargeted after this open cannot switch to a different inode.
 int
 request_serial_device_lock(const request_t *request,
                            unsigned int timeout_ms,
@@ -353,7 +357,11 @@ request_serial_device_lock(const request_t *request,
                                    "unable to open serial device");
         return -1;
     }
-    int fd = open(request->serial_device, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    int fd;
+    do {
+        fd = open(request->serial_device,
+                  O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         if (failure_reason != NULL && failure_reason_size > 0) {
             snprintf(failure_reason,
@@ -371,8 +379,11 @@ request_serial_device_lock(const request_t *request,
             return 0;
         }
         int lock_error = errno;
-        if (lock_error != EWOULDBLOCK && lock_error != EAGAIN &&
-            lock_error != EINTR) {
+        if (lock_error != EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+            && lock_error != EWOULDBLOCK
+#endif
+            && lock_error != EINTR) {
             if (failure_reason != NULL && failure_reason_size > 0) {
                 snprintf(failure_reason,
                          failure_reason_size,
@@ -394,6 +405,32 @@ request_serial_device_lock(const request_t *request,
         uint64_t remaining = deadline - now;
         request_sleep_ms(remaining < 10 ? (unsigned int)remaining : 10U);
     }
+}
+
+int
+request_serial_device_locked_path(int locked_fd, char *path, size_t path_size) {
+    if (locked_fd < 0 || path == NULL || path_size == 0) {
+        return -1;
+    }
+    // Linux keeps the open file pinned at /proc/self/fd/<fd>; opening this
+    // path resolves to the exact inode already locked even if the original
+    // device node/symlink is replaced or retargeted concurrently. Fail closed
+    // if procfs is unavailable instead of falling back to a name lookup.
+#if defined(__linux__)
+    int written = snprintf(path, path_size, "/proc/self/fd/%d", locked_fd);
+    if (written <= 0 || (size_t)written >= path_size) {
+        path[0] = '\0';
+        return -1;
+    }
+    if (access(path, F_OK) != 0) {
+        path[0] = '\0';
+        return -1;
+    }
+    return 0;
+#else
+    path[0] = '\0';
+    return -1;
+#endif
 }
 
 void
@@ -747,6 +784,16 @@ handle_request(void *arg) {
     int serial_lock_fd = -1;
     char failure_reason[128] = "request failed";
 
+    // Worker threads inherit the main unblocked signal mask. Block shutdown
+    // signals here so process-directed SIGINT/SIGTERM/SIGHUP are delivered to
+    // the main thread, which owns signal handling, log reopen, and shutdown.
+    sigset_t blocked_signals;
+    sigemptyset(&blocked_signals);
+    sigaddset(&blocked_signals, SIGINT);
+    sigaddset(&blocked_signals, SIGTERM);
+    sigaddset(&blocked_signals, SIGHUP);
+    pthread_sigmask(SIG_BLOCK, &blocked_signals, NULL);
+
     pthread_detach(pthread_self());
 
     // Emit verbose acceptance from the worker so a failed pthread_create never
@@ -762,8 +809,43 @@ handle_request(void *arg) {
     }
 
     if (req->format == 1) {
-        ctx = request_modbus_new_rtu(req);
+        unsigned int timeout_ms = (unsigned int)req->timeout * 1000U;
+        uint64_t lock_deadline = request_monotonic_ms() + timeout_ms;
+        if (request_transport_lock_until(req, timeout_ms) != 0) {
+            snprintf(
+                failure_reason, sizeof(failure_reason), "%s", "transport busy");
+            goto modbus_cleanup;
+        }
+        transport_locked = 1;
+
+        uint64_t now = request_monotonic_ms();
+        unsigned int remaining_ms =
+            now >= lock_deadline ? 0U : (unsigned int)(lock_deadline - now);
+        if (request_serial_device_lock(req,
+                                       remaining_ms,
+                                       &serial_lock_fd,
+                                       failure_reason,
+                                       sizeof(failure_reason)) != 0) {
+            goto modbus_cleanup;
+        }
+        char serial_path[64];
+        if (request_serial_device_locked_path(
+                serial_lock_fd, serial_path, sizeof(serial_path)) != 0) {
+            snprintf(failure_reason,
+                     sizeof(failure_reason),
+                     "%s",
+                     "unable to resolve locked serial device");
+            goto modbus_cleanup;
+        }
+        ctx = request_modbus_new_rtu_path(req, serial_path);
     } else {
+        if (req->ip_type == IP_TYPE_HOSTNAME && req->resolved_ip[0] == '\0') {
+            snprintf(failure_reason,
+                     sizeof(failure_reason),
+                     "%s",
+                     "unresolved hostname target");
+            goto modbus_cleanup;
+        }
         const char *target =
             req->resolved_ip[0] != '\0' ? req->resolved_ip : req->ip;
         ctx = modbus_new_tcp_pi(target, req->port);
@@ -786,27 +868,6 @@ handle_request(void *arg) {
                  "%s",
                  modbus_strerror(errno));
         goto modbus_cleanup;
-    }
-    if (req->format == 1) {
-        unsigned int timeout_ms = (unsigned int)req->timeout * 1000U;
-        uint64_t lock_deadline = request_monotonic_ms() + timeout_ms;
-        if (request_transport_lock_until(req, timeout_ms) != 0) {
-            snprintf(
-                failure_reason, sizeof(failure_reason), "%s", "transport busy");
-            goto modbus_cleanup;
-        }
-        transport_locked = 1;
-
-        uint64_t now = request_monotonic_ms();
-        unsigned int remaining_ms =
-            now >= lock_deadline ? 0U : (unsigned int)(lock_deadline - now);
-        if (request_serial_device_lock(req,
-                                       remaining_ms,
-                                       &serial_lock_fd,
-                                       failure_reason,
-                                       sizeof(failure_reason)) != 0) {
-            goto modbus_cleanup;
-        }
     }
     if (modbus_connect(ctx) == -1) {
         snprintf(failure_reason,
@@ -894,7 +955,7 @@ modbus_cleanup:
         unsigned int suppressed = 0;
         if (request_allow_internal_failure_log(&suppressed)) {
             if (suppressed > 0) {
-                flog(logfile,
+                flog(NULL,
                      "internal Modbus request failed (function %hhu, address "
                      "%u, count %hu): %s (%u similar failure(s) suppressed)\n",
                      req->function,
@@ -903,7 +964,7 @@ modbus_cleanup:
                      failure_reason,
                      suppressed);
             } else {
-                flog(logfile,
+                flog(NULL,
                      "internal Modbus request failed (function %hhu, address "
                      "%u, count %hu): %s\n",
                      req->function,

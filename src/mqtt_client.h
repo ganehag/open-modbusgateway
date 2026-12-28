@@ -34,7 +34,7 @@ int mqtt_register_publish_callbacks(struct mosquitto *mosq,
                                     int protocol_version);
 void mqtt_publish_callback(struct mosquitto *mosq, void *obj, int mid);
 #if defined(LIBMOSQUITTO_VERSION_NUMBER) &&                                    \
-    LIBMOSQUITTO_VERSION_NUMBER >= 1060000
+    LIBMOSQUITTO_VERSION_NUMBER >= 1006000
 void mqtt_publish_v5_callback(struct mosquitto *mosq,
                               void *obj,
                               int mid,

@@ -318,7 +318,7 @@ mqtt_message_callback(struct mosquitto *mosq,
         char safe_port[sizeof(req->port)];
         sanitize_log_text(safe_ip, sizeof(safe_ip), req->ip);
         sanitize_log_text(safe_port, sizeof(safe_port), req->port);
-        flog(logfile,
+        flog(NULL,
              "format 0 parsed: %hhu %llu %hhu %s %s %hu %hhu %hhu %u %hu %s\n",
              req->format,
              req->cookie,
@@ -334,7 +334,7 @@ mqtt_message_callback(struct mosquitto *mosq,
     } else {
         char safe_serial[sizeof(req->serial_id)];
         sanitize_log_text(safe_serial, sizeof(safe_serial), serial_token);
-        flog(logfile,
+        flog(NULL,
              "format 1 parsed: %hhu %llu %s %hu %hhu %hhu %u %hu %s\n",
              req->format,
              req->cookie,
@@ -359,7 +359,7 @@ mqtt_message_callback(struct mosquitto *mosq,
         if (strchr(serial_token, ':') != NULL) {
             char safe_token[sizeof(req->serial_id)];
             sanitize_log_text(safe_token, sizeof(safe_token), serial_token);
-            flog(logfile,
+            flog(NULL,
                  "unexpected serial override in gateway id '%s'\n",
                  safe_token);
             error = MQTT_INVALID_REQUEST;
@@ -375,7 +375,7 @@ mqtt_message_callback(struct mosquitto *mosq,
         if (gateway == NULL) {
             char safe_id[sizeof(req->serial_id)];
             sanitize_log_text(safe_id, sizeof(safe_id), req->serial_id);
-            flog(logfile, "unknown serial gateway id '%s'\n", safe_id);
+            flog(NULL, "unknown serial gateway id '%s'\n", safe_id);
             error = MQTT_INVALID_REQUEST;
             goto cleanup;
         }
@@ -400,7 +400,7 @@ mqtt_message_callback(struct mosquitto *mosq,
 
     if (req->format == 0 && req->ip_type > 2) {
         error = MQTT_INVALID_REQUEST;
-        flog(logfile, "invalid IP type in request\n");
+        flog(NULL, "invalid IP type in request\n");
         goto cleanup;
     }
 
@@ -422,14 +422,14 @@ mqtt_message_callback(struct mosquitto *mosq,
     // Parsing of register values
     if (req->function == 15 || req->function == 16) {
         if (!has_value_block) {
-            flog(logfile, "missing register payload for write request\n");
+            flog(NULL, "missing register payload for write request\n");
             error = MQTT_INVALID_REQUEST;
             goto cleanup;
         }
 
         if (raw_registers == NULL ||
             parse_register_values(raw_registers, req) != 0) {
-            flog(logfile, "invalid register values supplied\n");
+            flog(NULL, "invalid register values supplied\n");
             error = MQTT_INVALID_REQUEST;
             goto cleanup;
         }
@@ -437,12 +437,12 @@ mqtt_message_callback(struct mosquitto *mosq,
         if (has_value_block && req->format == 0) {
             // format 0 includes a trailing values block only for writes
             error = MQTT_INVALID_REQUEST;
-            flog(logfile, "unexpected payload for read request\n");
+            flog(NULL, "unexpected payload for read request\n");
             goto cleanup;
         }
         if (has_value_block && req->format == 1) {
             error = MQTT_INVALID_REQUEST;
-            flog(logfile, "unexpected payload for read request\n");
+            flog(NULL, "unexpected payload for read request\n");
             goto cleanup;
         }
     }
@@ -450,12 +450,12 @@ mqtt_message_callback(struct mosquitto *mosq,
     if (filter_match(config->head, req) != 0) {
         error = MQTT_MESSAGE_BLOCKED;
         if ((size_t)message->payloadlen > MQTT_MAX_BLOCKED_LOG_PAYLOAD) {
-            flog(logfile,
+            flog(NULL,
                  "request blocked {%s...} (%d bytes, truncated)\n",
                  safe_payload,
                  message->payloadlen);
         } else {
-            flog(logfile, "request blocked {%s}\n", safe_payload);
+            flog(NULL, "request blocked {%s}\n", safe_payload);
         }
         goto cleanup;
     }
@@ -574,7 +574,7 @@ mqtt_connect_callback(struct mosquitto *mosq, void *obj, int result) {
 
     if (result != MOSQ_ERR_SUCCESS) {
         // The main loop reports on_mqtt_disconnected once from its error path.
-        flog(logfile,
+        flog(NULL,
              "MQTT connection rejected: %s\n",
              mosquitto_connack_string(result));
         return;
@@ -585,7 +585,7 @@ mqtt_connect_callback(struct mosquitto *mosq, void *obj, int result) {
     if (rc != MOSQ_ERR_SUCCESS) {
         // Disconnecting makes the main loop observe the failure and emit a
         // single on_mqtt_disconnected event.
-        flog(logfile, "unable to subscribe: %s\n", mosquitto_strerror(rc));
+        flog(NULL, "unable to subscribe: %s\n", mosquitto_strerror(rc));
         mosquitto_disconnect(mosq);
         return;
     }
@@ -608,7 +608,7 @@ mqtt_subscribe_callback(struct mosquitto *mosq,
     if (qos_count <= 0 || granted_qos == NULL) {
         // Disconnect without emitting here; the main loop reports the failed
         // connection attempt exactly once from its error path.
-        flog(logfile, "MQTT subscription failed: invalid SUBACK payload\n");
+        flog(NULL, "MQTT subscription failed: invalid SUBACK payload\n");
         mosquitto_disconnect(mosq);
         return;
     }
@@ -616,7 +616,7 @@ mqtt_subscribe_callback(struct mosquitto *mosq,
     for (int i = 0; i < qos_count; i++) {
         int granted = granted_qos[i];
         if (granted == 0x80 || granted < 0 || granted > 2) {
-            flog(logfile,
+            flog(NULL,
                  "MQTT subscription rejected by broker (granted QoS %d)\n",
                  granted);
             mosquitto_disconnect(mosq);
@@ -633,37 +633,35 @@ mqtt_logfile_log(int rc) {
     case MOSQ_ERR_SUCCESS:
         return;
     case MOSQ_ERR_INVAL:
-        flog(logfile, "MQTT publish failed: invalid input parameters\n");
+        flog(NULL, "MQTT publish failed: invalid input parameters\n");
         break;
     case MOSQ_ERR_NOMEM:
-        flog(logfile, "MQTT publish failed: out of memory\n");
+        flog(NULL, "MQTT publish failed: out of memory\n");
         break;
     case MOSQ_ERR_NO_CONN:
-        flog(logfile, "MQTT publish failed: not connected to broker\n");
+        flog(NULL, "MQTT publish failed: not connected to broker\n");
         break;
     case MOSQ_ERR_CONN_LOST:
-        flog(logfile, "MQTT publish failed: connection lost\n");
+        flog(NULL, "MQTT publish failed: connection lost\n");
         break;
     case MOSQ_ERR_PROTOCOL:
-        flog(logfile,
+        flog(NULL,
              "MQTT publish failed: protocol error while communicating with "
              "broker\n");
         break;
     case MOSQ_ERR_PAYLOAD_SIZE:
-        flog(logfile, "MQTT publish failed: payload is too large\n");
+        flog(NULL, "MQTT publish failed: payload is too large\n");
         break;
     case MOSQ_ERR_ERRNO:
-        flog(logfile,
-             "MQTT publish failed: network error: %s\n",
-             strerror(errno));
+        flog(NULL, "MQTT publish failed: network error: %s\n", strerror(errno));
         break;
         /*
                 case MOSQ_ERR_MALFORMED_UTF8:
-                    flog(logfile, "malformed reply topic\n");
+                    flog(NULL, "malformed reply topic\n");
                 break;
         */
     default:
-        flog(logfile,
+        flog(NULL,
              "MQTT publish failed: unknown error while publishing to broker "
              "(%d)\n",
              rc);
@@ -683,7 +681,7 @@ mqtt_publish_callback(struct mosquitto *mosq, void *obj, int mid) {
 }
 
 #if defined(LIBMOSQUITTO_VERSION_NUMBER) &&                                    \
-    LIBMOSQUITTO_VERSION_NUMBER >= 1060000
+    LIBMOSQUITTO_VERSION_NUMBER >= 1006000
 void
 mqtt_publish_v5_callback(struct mosquitto *mosq,
                          void *obj,
@@ -699,7 +697,7 @@ mqtt_publish_v5_callback(struct mosquitto *mosq,
     }
 
     if (reason_code < 0) {
-        flog(logfile,
+        flog(NULL,
              "MQTT publish failed: mid=%d network error (%d)\n",
              mid,
              reason_code);
@@ -709,7 +707,7 @@ mqtt_publish_v5_callback(struct mosquitto *mosq,
     char safe_reason[128];
     sanitize_log_text(
         safe_reason, sizeof(safe_reason), mosquitto_reason_string(reason_code));
-    flog(logfile,
+    flog(NULL,
          "MQTT publish failed: mid=%d reason code 0x%02x (%s)\n",
          mid,
          (unsigned int)reason_code,
@@ -724,14 +722,14 @@ mqtt_register_publish_callbacks(struct mosquitto *mosq, int protocol_version) {
     }
 
 #if defined(LIBMOSQUITTO_VERSION_NUMBER) &&                                    \
-    LIBMOSQUITTO_VERSION_NUMBER >= 1060000
+    LIBMOSQUITTO_VERSION_NUMBER >= 1006000
     if (protocol_version == MQTT_PROTOCOL_V5) {
         mosquitto_publish_v5_callback_set(mosq, mqtt_publish_v5_callback);
         return 0;
     }
 #else
     if (protocol_version == MQTT_PROTOCOL_V5) {
-        flog(logfile,
+        flog(NULL,
              "MQTT v5 publish completion callbacks are unavailable in this "
              "libmosquitto build\n");
     }

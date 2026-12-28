@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,16 @@ request_serial_device_lock(const request_t *request,
     if (failure_reason != NULL && failure_reason_size > 0) {
         failure_reason[0] = '\0';
     }
+    return 0;
+}
+
+int
+request_serial_device_locked_path(int locked_fd, char *path, size_t path_size) {
+    (void)locked_fd;
+    if (path == NULL || path_size < sizeof("/dev/null")) {
+        return -1;
+    }
+    snprintf(path, path_size, "%s", "/dev/null");
     return 0;
 }
 
@@ -162,8 +173,15 @@ test_automation_string_gfind_and_rep_safety(void) {
         "  if string.rep('x', 0) ~= '' then error('rep zero') end\n"
         "  if string.rep('', 2000000000) ~= '' then error('rep empty huge') "
         "end\n"
+        "  if string.rep('', 3) ~= '' then error('rep empty default sep') end\n"
+        "  if sep_result == 'ab-ab-ab' and string.rep('', 3, 'x') ~= 'xx' "
+        "then\n"
+        "    error('rep empty separator')\n"
+        "  end\n"
         "  local ok = pcall(string.rep, 'x', 2000000000)\n"
         "  if ok then error('huge rep accepted') end\n"
+        "  ok = pcall(string.rep, '', 2000000000, 'x')\n"
+        "  if ok then error('huge empty separator accepted') end\n"
         "  ok = pcall(string.rep, 'x', 2 * 1024 * 1024)\n"
         "  if ok then error('over limit rep accepted') end\n"
         "  ok = pcall(string.rep, 'x', 2.5)\n"
@@ -589,6 +607,10 @@ test_automation_sandbox_restrictions(void) {
         "     string.gmatch ~= nil or string.gsub ~= nil or\n"
         "     string.gfind ~= nil then\n"
         "    error('string pattern function exposed')\n"
+        "  end\n"
+        "  if string.pack ~= nil or string.packsize ~= nil or\n"
+        "     string.unpack ~= nil then\n"
+        "    error('string binary packing exposed')\n"
         "  end\n"
         "  if table.move ~= nil then error('table.move exposed') end\n"
         "  if type(string.rep) ~= 'function' or type(string.sub) ~= 'function' "
@@ -2075,4 +2097,442 @@ test_automation_script_size_limit_boundary(void) {
     unlink(oversized_path);
     free(oversized_path);
     free(content);
+}
+
+void
+test_automation_submit_write_timeout_bounded(void) {
+    mqtt_test_silence_logs();
+    mqtt_test_reset();
+
+    config_t config;
+    serial_gateway_t gateway;
+    mqtt_test_setup_serial_config(&config, &gateway);
+    mqtt_test_add_serial_filter(&config, "ttyusb0", 7, 16, 0, 15);
+
+    char *path = write_script(
+        "function on_request_accepted(event)\n"
+        "  local ok, err = gateway.submit_write_to(event.target, 10, {1})\n"
+        "  if not ok then error('submit failed: ' .. tostring(err)) end\n"
+        "end\n");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path);
+    CU_ASSERT_EQUAL(automation_init(path), 0);
+    automation_set_config(&config);
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 1;
+    request.slave_id = 7;
+    request.function = 16;
+    request.timeout = 5;
+    strncpy(request.serial_id, "ttyusb0", sizeof(request.serial_id) - 1);
+
+    const struct {
+        uint16_t configured_timeout;
+        uint16_t max_request_timeout;
+        uint16_t expected;
+    } cases[] = {
+        {999, 7, 7},
+        {3, 7, 3},
+        {0, 0, 10},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        config.timeout = cases[i].configured_timeout;
+        config.max_request_timeout = cases[i].max_request_timeout;
+        CU_ASSERT_EQUAL(automation_emit_request_accepted(&request), 0);
+        request_t *submitted = mqtt_test_take_submitted_request();
+        CU_ASSERT_PTR_NOT_NULL_FATAL(submitted);
+        CU_ASSERT_EQUAL(submitted->timeout, cases[i].expected);
+        free(submitted);
+    }
+
+    automation_shutdown();
+    filter_free(&config.head);
+    unlink(path);
+    free(path);
+}
+
+void
+test_automation_table_concat_instruction_budget(void) {
+    set_logfile("/dev/null");
+    char *path = write_script(
+        "function on_gateway_started(event)\n"
+        "  local values = {}\n"
+        "  for i = 1, 4096 do values[i] = i end\n"
+        "  for round = 1, 10 do\n"
+        "    local joined = table.concat(values, ',')\n"
+        "    if type(joined) ~= 'string' then error('concat failed') end\n"
+        "  end\n"
+        "end\n");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path);
+    CU_ASSERT_EQUAL(automation_init(path), 0);
+    CU_ASSERT_NOT_EQUAL(automation_emit_gateway_started(), 0);
+    automation_shutdown();
+    unlink(path);
+    free(path);
+}
+
+void
+test_automation_internal_log_flood_bounded(void) {
+    char log_path[] = "/tmp/openmmg-automation-internal-log-XXXXXX";
+    int log_fd = mkstemp(log_path);
+    CU_ASSERT_TRUE_FATAL(log_fd >= 0);
+    close(log_fd);
+    set_logfile(log_path);
+
+    char *path =
+        write_script("function on_internal_write(event)\n"
+                     "  for i = 1, 40 do\n"
+                     "    gateway.log('internal flood ' .. tostring(i))\n"
+                     "  end\n"
+                     "end\n");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path);
+    CU_ASSERT_EQUAL(automation_init(path), 0);
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.internal = true;
+    request.format = 1;
+    request.slave_id = 1;
+    request.function = 16;
+    request.register_addr = 4;
+    request.register_count = 1;
+    request.data[0] = 7;
+    strncpy(request.serial_id, "ttyusb0", sizeof(request.serial_id) - 1);
+    for (unsigned int i = 0; i < 128; i++) {
+        request.cookie = i;
+        automation_queue_modbus_result(&request, 1, NULL);
+    }
+    CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    automation_shutdown();
+    close_logfile();
+
+    FILE *log = fopen(log_path, "rb");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(log);
+    char buffer[65536];
+    size_t length = fread(buffer, 1, sizeof(buffer) - 1, log);
+    fclose(log);
+    buffer[length] = '\0';
+
+    int line_count = 0;
+    for (size_t i = 0; i < length; i++) {
+        if (buffer[i] == '\n') {
+            line_count++;
+        }
+    }
+    CU_ASSERT_TRUE(line_count > 32);
+    CU_ASSERT_TRUE(line_count <= 600);
+    CU_ASSERT_TRUE(count_substrings(buffer, "automation: internal flood") <=
+                   512);
+    CU_ASSERT_TRUE(count_substrings(buffer, "global log rate limit exceeded") >=
+                   1);
+
+    unlink(path);
+    free(path);
+    unlink(log_path);
+}
+
+static int
+automation_modbus_serve_once(int listener_fd) {
+    struct pollfd poll_fd = {.fd = listener_fd, .events = POLLIN};
+    if (poll(&poll_fd, 1, 5000) <= 0) {
+        return -1;
+    }
+    int client_fd = accept(listener_fd, NULL, NULL);
+    if (client_fd < 0) {
+        return -1;
+    }
+
+    unsigned char request[260];
+    ssize_t received = 0;
+    struct pollfd client_poll = {.fd = client_fd, .events = POLLIN};
+    if (poll(&client_poll, 1, 5000) > 0) {
+        received = recv(client_fd, request, sizeof(request), 0);
+    }
+    int served = -1;
+    if (received >= 12) {
+        unsigned char response[11];
+        response[0] = request[0];
+        response[1] = request[1];
+        response[2] = 0;
+        response[3] = 0;
+        response[4] = 0;
+        response[5] = 5;
+        response[6] = request[6];
+        response[7] = 3;
+        response[8] = 2;
+        response[9] = 0x12;
+        response[10] = 0x34;
+        if (send(client_fd, response, sizeof(response), MSG_NOSIGNAL) ==
+            (ssize_t)sizeof(response)) {
+            served = 0;
+        }
+    }
+    close(client_fd);
+    return served;
+}
+
+void
+test_automation_helper_uses_pinned_address(void) {
+    mqtt_test_silence_logs();
+
+    int listener_fd = socket(AF_INET, SOCK_STREAM, 0);
+    CU_ASSERT_NOT_EQUAL_FATAL(listener_fd, -1);
+    int reuse = 1;
+    setsockopt(listener_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    CU_ASSERT_EQUAL_FATAL(
+        bind(listener_fd, (struct sockaddr *)&address, sizeof(address)), 0);
+    CU_ASSERT_EQUAL_FATAL(listen(listener_fd, 1), 0);
+    socklen_t address_length = sizeof(address);
+    CU_ASSERT_EQUAL_FATAL(
+        getsockname(listener_fd, (struct sockaddr *)&address, &address_length),
+        0);
+    unsigned int port = ntohs(address.sin_port);
+    char port_text[16];
+    snprintf(port_text, sizeof(port_text), "%u", port);
+
+    // The test harness stubs pthread_create, so serve the Modbus response from
+    // a forked child process instead of a thread.
+    pid_t server_pid = fork();
+    CU_ASSERT_TRUE_FATAL(server_pid >= 0);
+    if (server_pid == 0) {
+        int serve_result = automation_modbus_serve_once(listener_fd);
+        _exit(serve_result == 0 ? 0 : 1);
+    }
+
+    char *path = write_script(
+        "function on_before_request(request)\n"
+        "  local values, err = gateway.read_registers(1, 1)\n"
+        "  if values == nil then error('helper read failed: ' .. "
+        "tostring(err)) end\n"
+        "  if values[1] ~= 0x1234 then error('bad helper value') end\n"
+        "end\n");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path);
+    CU_ASSERT_EQUAL(automation_init(path), 0);
+
+    config_t config;
+    filter_t filter;
+    memset(&config, 0, sizeof(config));
+    memset(&filter, 0, sizeof(filter));
+    filter.applies_tcp = 1;
+    filter.has_hostname = 1;
+    strncpy(
+        filter.hostname, "pinned-target.invalid", sizeof(filter.hostname) - 1);
+    filter.has_port_range = 1;
+    filter.port_min = (uint16_t)port;
+    filter.port_max = (uint16_t)port;
+    filter.slave_id = 5;
+    filter.function_code = 3;
+    filter.register_address_min = 0;
+    filter.register_address_max = 125;
+    filter.pinned_address_count = 1;
+    strncpy(filter.pinned_addresses[0],
+            "127.0.0.1",
+            sizeof(filter.pinned_addresses[0]) - 1);
+    filter.pinned_address_types[0] = IP_TYPE_IPV4;
+    config.head = &filter;
+
+    request_t request;
+    char reason[64] = {0};
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_HOSTNAME;
+    strncpy(request.ip, "pinned-target.invalid", sizeof(request.ip) - 1);
+    strncpy(request.port, port_text, sizeof(request.port) - 1);
+    request.slave_id = 5;
+    request.function = 3;
+    request.register_addr = 0;
+    request.register_count = 1;
+    request.timeout = 5;
+
+    CU_ASSERT_EQUAL(
+        automation_intercept_request(&config, &request, reason, sizeof(reason)),
+        0);
+    automation_shutdown();
+    close(listener_fd);
+    CU_ASSERT_EQUAL(wait_for_child_bounded(server_pid, 5000), 0);
+    unlink(path);
+    free(path);
+}
+
+void
+test_automation_tcp_target_pins_resolved_ip(void) {
+    mqtt_test_silence_logs();
+    mqtt_test_reset();
+
+    config_t config;
+    filter_t filter;
+    memset(&config, 0, sizeof(config));
+    memset(&filter, 0, sizeof(filter));
+    config.timeout = 5;
+    config.max_request_timeout = 60;
+    filter.applies_tcp = 1;
+    filter.has_hostname = 1;
+    strncpy(
+        filter.hostname, "pinned-target.invalid", sizeof(filter.hostname) - 1);
+    filter.has_port_range = 1;
+    filter.port_min = 1502;
+    filter.port_max = 1502;
+    filter.slave_id = 7;
+    filter.function_code = 16;
+    filter.register_address_min = 0;
+    filter.register_address_max = 125;
+    filter.pinned_address_count = 1;
+    strncpy(filter.pinned_addresses[0],
+            "127.0.0.1",
+            sizeof(filter.pinned_addresses[0]) - 1);
+    filter.pinned_address_types[0] = IP_TYPE_IPV4;
+    config.head = &filter;
+
+    char *path = write_script(
+        "ids = {}\n"
+        "submitted = false\n"
+        "function on_request_accepted(event)\n"
+        "  ids[#ids + 1] = event.target.id\n"
+        "  if event.cookie == 1 then\n"
+        "    local ok, err = gateway.submit_write_to(event.target, 10, {123})\n"
+        "    if not ok then error('submit failed: ' .. tostring(err)) end\n"
+        "    submitted = true\n"
+        "  end\n"
+        "end\n"
+        "function on_gateway_started(event)\n"
+        "  if #ids ~= 2 then error('missing targets') end\n"
+        "  if ids[1] == ids[2] then\n"
+        "    error('stale target reused across resolved address change')\n"
+        "  end\n"
+        "  if not submitted then error('write was not submitted') end\n"
+        "end\n");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path);
+    CU_ASSERT_EQUAL(automation_init(path), 0);
+    automation_set_config(&config);
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_HOSTNAME;
+    strncpy(request.ip, "pinned-target.invalid", sizeof(request.ip) - 1);
+    strncpy(request.port, "1502", sizeof(request.port) - 1);
+    request.slave_id = 7;
+    request.function = 16;
+    request.register_addr = 0;
+    request.register_count = 1;
+    request.timeout = 5;
+    request.resolved_ip_type = IP_TYPE_IPV4;
+    strncpy(request.resolved_ip, "127.0.0.2", sizeof(request.resolved_ip) - 1);
+    request.cookie = 1;
+    CU_ASSERT_EQUAL(automation_emit_request_accepted(&request), 0);
+
+    strncpy(request.resolved_ip, "127.0.0.1", sizeof(request.resolved_ip) - 1);
+    request.cookie = 2;
+    CU_ASSERT_EQUAL(automation_emit_request_accepted(&request), 0);
+    CU_ASSERT_EQUAL(automation_emit_gateway_started(), 0);
+
+    request_t *submitted = mqtt_test_take_submitted_request();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(submitted);
+    CU_ASSERT_STRING_EQUAL(submitted->resolved_ip, "127.0.0.1");
+    CU_ASSERT_EQUAL(submitted->resolved_ip_type, IP_TYPE_IPV4);
+    CU_ASSERT_EQUAL(submitted->timeout, 5);
+    free(submitted);
+
+    automation_shutdown();
+    unlink(path);
+    free(path);
+}
+
+void
+test_automation_lua_deadline_exhaustion(void) {
+    char log_path[] = "/tmp/openmmg-automation-deadline-log-XXXXXX";
+    int log_fd = mkstemp(log_path);
+    CU_ASSERT_TRUE_FATAL(log_fd >= 0);
+    close(log_fd);
+    set_logfile(log_path);
+
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    CU_ASSERT_TRUE_FATAL(listener >= 0);
+    int reuse = 1;
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    CU_ASSERT_EQUAL_FATAL(
+        bind(listener, (struct sockaddr *)&address, sizeof(address)), 0);
+    CU_ASSERT_EQUAL_FATAL(listen(listener, 1), 0);
+    socklen_t address_length = sizeof(address);
+    CU_ASSERT_EQUAL_FATAL(
+        getsockname(listener, (struct sockaddr *)&address, &address_length), 0);
+    unsigned int port = ntohs(address.sin_port);
+    char port_text[16];
+    snprintf(port_text, sizeof(port_text), "%u", port);
+
+    char *path = write_script(
+        "function on_before_request(request)\n"
+        "  local ok, err = pcall(function()\n"
+        "    local values, read_err = gateway.read_registers(1, 1)\n"
+        "    for i = 1, 8 do gateway.read_registers(1, 1) end\n"
+        "    while true do end\n"
+        "  end)\n"
+        "  if ok then error('pcall swallowed callback deadline') end\n"
+        "end\n");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path);
+    CU_ASSERT_EQUAL(automation_init(path), 0);
+
+    config_t config;
+    filter_t filter;
+    memset(&config, 0, sizeof(config));
+    memset(&filter, 0, sizeof(filter));
+    CU_ASSERT_EQUAL(ip_cidr_to_in6("::ffff:127.0.0.1/128", &filter.iprange), 0);
+    filter.applies_tcp = 1;
+    filter.has_ip_range = 1;
+    filter.has_port_range = 1;
+    filter.port_min = (uint16_t)port;
+    filter.port_max = (uint16_t)port;
+    filter.slave_id = 5;
+    filter.function_code = 3;
+    filter.register_address_min = 0;
+    filter.register_address_max = 125;
+    config.head = &filter;
+
+    request_t request;
+    char reason[64] = {0};
+    memset(&request, 0, sizeof(request));
+    request.format = 0;
+    request.ip_type = IP_TYPE_IPV4;
+    strncpy(request.ip, "127.0.0.1", sizeof(request.ip) - 1);
+    strncpy(request.port, port_text, sizeof(request.port) - 1);
+    request.slave_id = 5;
+    request.function = 3;
+    request.register_addr = 0;
+    request.register_count = 1;
+    request.timeout = 5;
+
+    long long started = test_monotonic_ms();
+    CU_ASSERT_NOT_EQUAL(
+        automation_intercept_request(&config, &request, reason, sizeof(reason)),
+        0);
+    long long elapsed = test_monotonic_ms() - started;
+    CU_ASSERT_TRUE(elapsed >= 4000);
+    CU_ASSERT_TRUE(elapsed < 8000);
+
+    close(listener);
+    automation_shutdown();
+    close_logfile();
+
+    FILE *log = fopen(log_path, "rb");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(log);
+    char buffer[8192];
+    size_t length = fread(buffer, 1, sizeof(buffer) - 1, log);
+    fclose(log);
+    buffer[length] = '\0';
+    CU_ASSERT_PTR_NOT_NULL(
+        strstr(buffer, "automation callback time budget exceeded"));
+
+    unlink(path);
+    free(path);
+    unlink(log_path);
 }

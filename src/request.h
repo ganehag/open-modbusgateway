@@ -83,6 +83,8 @@ int request_serial_device_lock(const request_t *request,
                                int *locked_fd,
                                char *failure_reason,
                                size_t failure_reason_size);
+int
+request_serial_device_locked_path(int locked_fd, char *path, size_t path_size);
 void request_serial_device_unlock(int locked_fd);
 int request_validate_modbus(const request_t *request, int one_based_address);
 
