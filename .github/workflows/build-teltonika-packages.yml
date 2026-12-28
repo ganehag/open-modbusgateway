@@ -16,13 +16,12 @@ on:
           - rut9m-r
           - trb1-r
 
-permissions:
-  contents: write
-  packages: read
+permissions: {}
 
 jobs:
   select-targets:
     runs-on: ubuntu-latest
+    permissions: {}
     outputs:
       targets: ${{ steps.matrix.outputs.targets }}
     steps:
@@ -39,6 +38,9 @@ jobs:
   build:
     needs: select-targets
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -51,20 +53,37 @@ jobs:
     steps:
       - name: Check out release source
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Build OpenWrt package
         env:
           SDK_DIR: /opt/teltonika-sdk
         run: |
-          set -eu
-          # The SDK image supplies the prebuilt toolchain. Point its package
-          # recipe at this immutable checkout so a release never builds an
-          # unrelated revision cached in the image.
-          package_makefile="$SDK_DIR/package/open-modbusgateway/Makefile"
-          sed -i "s|^PKG_SOURCE_URL:=.*|PKG_SOURCE_URL:=file://${GITHUB_WORKSPACE}|" "$package_makefile"
-          sed -i "s|^PKG_SOURCE_VERSION:=.*|PKG_SOURCE_VERSION:=${GITHUB_SHA}|" "$package_makefile"
-          rm -f "$SDK_DIR/dl/open-modbusgateway-0.4.0.tar.xz"
-          rm -rf "$SDK_DIR/build_dir"/*/open-modbusgateway-0.4.0
+          set -euo pipefail
+          package_dir="$SDK_DIR/package/open-modbusgateway"
+          # The image's baked recipe may be stale. Always build with the
+          # checked-out recipe and pin its source to this exact commit.
+          rm -rf "$package_dir"
+          cp -a "$GITHUB_WORKSPACE/openwrt" "$package_dir"
+          chown -R builder:builder "$package_dir"
+
+          package_makefile="$package_dir/Makefile"
+          grep -qxF 'PKG_NAME:=open-modbusgateway' "$package_makefile"
+          grep -qxF 'PKG_SOURCE_PROTO:=git' "$package_makefile"
+          pkg_version="$(sed -n 's/^PKG_VERSION:=//p' "$package_makefile")"
+          test -n "$pkg_version"
+
+          sed -i \
+            -e "s|^PKG_SOURCE_URL:=.*|PKG_SOURCE_URL:=file://${GITHUB_WORKSPACE}|" \
+            -e "s|^PKG_SOURCE_VERSION:=.*|PKG_SOURCE_VERSION:=${GITHUB_SHA}|" \
+            "$package_makefile"
+          grep -qxF "PKG_SOURCE_URL:=file://${GITHUB_WORKSPACE}" "$package_makefile"
+          grep -qxF "PKG_SOURCE_VERSION:=${GITHUB_SHA}" "$package_makefile"
+          chown -R builder:builder "$package_dir"
+
+          rm -f "$SDK_DIR/dl/open-modbusgateway-${pkg_version}.tar.xz"
+          rm -rf "$SDK_DIR/build_dir"/*/"open-modbusgateway-${pkg_version}"
           # Teltonika's package rules omit recursive dependency builds in
           # QUILT mode. The package-builder image supplies that complete,
           # target-specific dependency closure already. Its fakeroot daemon
@@ -90,6 +109,9 @@ jobs:
     if: github.event_name == 'release' && success()
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
     steps:
       - name: Download package artifacts
         uses: actions/download-artifact@v4
@@ -102,4 +124,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload "${{ github.event.release.tag_name }}" dist/*.ipk --clobber
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_TAG"
+          gh release upload "$RELEASE_TAG" dist/*.ipk --clobber

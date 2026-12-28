@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
-# Build context is this directory. The verified SDK archive is placed at
-# downloads/<SDK_ARCHIVE> by scripts/build-teltonika-sdk-image.
+# Build context is the repository root (scripts/build-teltonika-sdk-image passes
+# it). The verified SDK archive is placed at teltonika/downloads/<SDK_ARCHIVE>
+# by that script.
 ARG SDK_BASE_IMAGE=ubuntu:jammy-20240808
 FROM ${SDK_BASE_IMAGE} AS sdk-base
 
@@ -123,9 +124,10 @@ FROM bootstrap AS gateway-dependencies
 
 # Populate the target staging area with Open Modbus Gateway's direct build
 # dependencies. Do not build the gateway here: release jobs supply their own
-# checked-out source revision. The source and all disposable object files are
-# removed below; only the compiler and installed target headers/libraries
-# survive.
+# checked-out source revision. Build logs are removed below. The compiler image
+# drops build_dir entirely; the package-builder image retains the prebuilt
+# target dependency build_dir trees alongside the installed headers/libraries
+# so package builds reuse that dependency state.
 RUN cd "$TELTONIKA_SDK_DIR" \
     && make package/libs/libmodbus/compile \
         package/network/services/mosquitto/compile -j"$(nproc)" FAKEROOT=

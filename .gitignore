@@ -16,6 +16,7 @@ node_modules
 /src/openmmg_tests-*.o
 /test/Makefile
 /test/openmmg_tests
+/test/request_tests
 /test/*.o
 /test/*.log
 /test/*.trs
@@ -27,3 +28,13 @@ node_modules
 
 # Downloaded Teltonika SDK archives are build inputs, not source files.
 /teltonika/downloads/
+
+# Local/test configuration and certificates; keep tracked examples.
+/src/cert/
+/src/omg2.conf
+/src/openmmg.conf
+/src/openmmg.conf.*
+!/src/openmmg.conf.example
+
+# Backup files left by editors and autotools.
+*~

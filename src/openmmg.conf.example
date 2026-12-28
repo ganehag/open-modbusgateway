@@ -3,6 +3,7 @@ config mqtt
 	option port '1883'
 	option reconnect_delay '5'
 	option max_inflight_requests '20'
+	option max_request_timeout '60'
 	option request_topic 'request'
 	option response_topic 'response'
 

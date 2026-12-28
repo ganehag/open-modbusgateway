@@ -3,12 +3,13 @@
 This directory builds private OCI images containing prepared Teltonika SDK
 toolchains. It does not build firmware. The expensive SDK bootstrap is performed
 only when an SDK line changes; normal gateway package builds reuse the image.
-The compact `compiler` image contains the prepared cross-toolchain. The
-`package-builder` image adds the installed target headers and libraries needed
-by Open Modbus Gateway and its dependencies. Neither image keeps the vendor
-archive, download cache, build logs, or disposable `build_dir` object trees.
-During bootstrap, the resolved feed revisions are saved in `feeds.lock` inside
-both images.
+The compact `compiler` image contains the prepared cross-toolchain and drops
+`build_dir` entirely. The `package-builder` image adds the installed target
+headers and libraries needed by Open Modbus Gateway and its dependencies, and
+retains the target dependency `build_dir` trees so package builds reuse that
+prebuilt dependency state. Both images remove the vendor archive, download
+cache, and build logs. During bootstrap, the resolved feed revisions are saved
+in `feeds.lock` inside both images.
 
 `targets.sh` records the vendor URL, the vendor-published MD5, and a SHA-256
 pin calculated from the verified archive. Do not change a version in place.
@@ -43,10 +44,18 @@ on the maintainer machine: GitHub Actions only pulls the finished image to make
 an IPK. Publish both `latest` and the SDK version tag; release package builds
 use `latest`, while the version tag is the retained, reproducible reference.
 
-`Build Teltonika packages` is the release workflow. It runs the OpenWrt package
-recipe inside the matching image and attaches the three IPKs to a published
-GitHub release. Use its manual dispatch only for package-build checks; it saves
-the IPKs as workflow artifacts rather than publishing a release.
+`Build Teltonika packages` is the release workflow. It copies the checked-out
+`openwrt/` recipe into the matching image, pins the recipe to the checked-out
+commit, builds the package, and attaches the three IPKs to a published GitHub
+release. Use its manual dispatch only for package-build checks; it saves the
+IPKs as workflow artifacts rather than publishing a release.
+
+The pinned SDKs do not provide Lua 5.4. RUT9_R 00.07.06.21 provides the Lua 5.1
+`lua`/`liblua` packages (`lua.pc`); RUT9M_R and TRB1_R 00.07.24 provide LuaJIT as
+`luajit2` (`luajit.pc`). When Lua automation is enabled, the OpenWrt recipe
+selects the matching SDK package, and the automated release build leaves Lua
+automation disabled. Lua-enabled Teltonika package builds are not exercised by
+the release workflow.
 
 SDK images contain Teltonika and third-party build material. Keep them private
 unless the relevant redistribution terms have been reviewed. The image labels

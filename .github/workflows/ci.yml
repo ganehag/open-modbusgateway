@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   unit:
     runs-on: ubuntu-latest
@@ -11,27 +14,45 @@ jobs:
       matrix:
         include:
           - lua: "5.1"
-            package: liblua5.1-0-dev
+            packages: liblua5.1-0-dev lua5.1
+            syntax_target: lua-example-check
+            luac: luac5.1
           - lua: "5.2"
-            package: liblua5.2-dev
+            packages: liblua5.2-dev lua5.2
+            syntax_target: lua-example-check
+            luac: luac5.2
           - lua: "5.3"
-            package: liblua5.3-dev
+            packages: liblua5.3-dev lua5.3
+            syntax_target: lua-example-check
+            luac: luac5.3
           - lua: "5.4"
-            package: liblua5.4-dev
+            packages: liblua5.4-dev lua5.4
+            syntax_target: lua-example-check
+            luac: luac5.4
+          - lua: "luajit"
+            packages: libluajit-5.1-dev luajit
+            syntax_target: lua-example-check-luajit
+            luac: ""
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: sudo apt-get update
       - run: >-
           sudo apt-get install -y autoconf automake libtool pkg-config
-          libcunit1-dev libmodbus-dev libmosquitto-dev ${{ matrix.package }}
+          libcunit1-dev libmodbus-dev libmosquitto-dev ${{ matrix.packages }}
       - run: autoreconf -fi
       - run: ./configure --enable-lua --prefix=/usr
+      - name: Check Lua example syntax
+        run: make -C test ${{ matrix.syntax_target }} LUAC="${{ matrix.luac }}"
       - run: make check
 
   sanitizer:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: sudo apt-get update
       - run: >-
           sudo apt-get install -y autoconf automake libtool pkg-config
@@ -39,14 +60,65 @@ jobs:
       - run: autoreconf -fi
       - run: >-
           ./configure --enable-lua --prefix=/usr
-          CFLAGS='-std=c11 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined'
+          CFLAGS='-std=c11 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all'
           LDFLAGS='-fsanitize=address,undefined'
-      - run: make check
+      - name: Run unit tests under sanitizers
+        env:
+          UBSAN_OPTIONS: halt_on_error=1
+        run: make check
+
+  sanitizer_integration:
+    runs-on: ubuntu-latest
+    env:
+      ASAN_OPTIONS: detect_leaks=0
+      UBSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update
+      - run: >-
+          sudo apt-get install -y autoconf automake libtool pkg-config socat
+          mosquitto mosquitto-clients libmodbus-dev libmosquitto-dev
+          libcunit1-dev liblua5.4-dev
+      - run: autoreconf -fi
+      - run: >-
+          ./configure --enable-lua --prefix=/usr
+          CFLAGS='-std=c11 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all'
+          LDFLAGS='-fsanitize=address,undefined'
+      - name: Run integration test under sanitizers
+        run: make integration-check
+
+  thread_sanitizer:
+    runs-on: ubuntu-latest
+    env:
+      TSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update
+      - run: >-
+          sudo apt-get install -y autoconf automake libtool pkg-config socat
+          mosquitto mosquitto-clients libcunit1-dev libmodbus-dev
+          libmosquitto-dev liblua5.4-dev
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
+      - run: autoreconf -fi
+      - run: >-
+          ./configure --enable-lua --prefix=/usr
+          CFLAGS='-std=c11 -g -O1 -fno-omit-frame-pointer -fsanitize=thread'
+          LDFLAGS='-fsanitize=thread'
+      - name: Run unit tests under ThreadSanitizer
+        run: make check
+      - name: Run integration test under ThreadSanitizer
+        run: make integration-check
 
   coverage:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: sudo apt-get update
       - run: >-
           sudo apt-get install -y autoconf automake libtool pkg-config gcovr
@@ -63,6 +135,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: sudo apt-get update
       - run: >-
           sudo apt-get install -y autoconf automake libtool pkg-config socat
@@ -76,6 +150,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: sudo apt-get update
       - run: >-
           sudo apt-get install -y autoconf automake libtool pkg-config

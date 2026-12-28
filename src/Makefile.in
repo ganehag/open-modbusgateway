@@ -238,6 +238,7 @@ PATH_SEPARATOR = @PATH_SEPARATOR@
 PKG_CONFIG = @PKG_CONFIG@
 PKG_CONFIG_LIBDIR = @PKG_CONFIG_LIBDIR@
 PKG_CONFIG_PATH = @PKG_CONFIG_PATH@
+PTHREAD_LIBS = @PTHREAD_LIBS@
 SET_MAKE = @SET_MAKE@
 SHELL = @SHELL@
 STRIP = @STRIP@
@@ -292,9 +293,9 @@ openmmg_SOURCES = config_parser.c filters.c iprange.c main.c request.c \
 	log.c mqtt_client.c $(am__append_1) $(am__append_2)
 noinst_HEADERS = config_parser.h filters.h iprange.h log.h mqtt_client.h request.h automation.h
 
-# mosquitto, modbus, pthread and libconfig
+# mosquitto, modbus, Lua, and pthread
 openmmg_CFLAGS = @MOSQUITTO_CFLAGS@ @MODBUS_CFLAGS@ @LUA_CFLAGS@
-openmmg_LDADD = @MOSQUITTO_LIBS@ @MOSQUITTO_LDFLAGS@ @MODBUS_LIBS@ @MODBUS_LDFLAGS@ @LUA_LIBS@ -lpthread
+openmmg_LDADD = @MOSQUITTO_LIBS@ @MOSQUITTO_LDFLAGS@ @MODBUS_LIBS@ @MODBUS_LDFLAGS@ @LUA_LIBS@ @PTHREAD_LIBS@
 AM_LDFLAGS = -s
 AM_CFLAGS = $(CFLAGS)
 all: all-am

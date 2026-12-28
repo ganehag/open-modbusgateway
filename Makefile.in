@@ -257,6 +257,7 @@ PATH_SEPARATOR = @PATH_SEPARATOR@
 PKG_CONFIG = @PKG_CONFIG@
 PKG_CONFIG_LIBDIR = @PKG_CONFIG_LIBDIR@
 PKG_CONFIG_PATH = @PKG_CONFIG_PATH@
+PTHREAD_LIBS = @PTHREAD_LIBS@
 SET_MAKE = @SET_MAKE@
 SHELL = @SHELL@
 STRIP = @STRIP@
@@ -307,9 +308,18 @@ top_build_prefix = @top_build_prefix@
 top_builddir = @top_builddir@
 top_srcdir = @top_srcdir@
 SUBDIRS = src $(am__append_1)
-EXTRA_DIST = test/run_serial_gateway_integration.sh test/rtu_slave_sim.c \
-    examples/automation.lua.example openwrt/Config.in openwrt/Makefile \
-    openwrt/openmmg.config openwrt/openmmg.init
+EXTRA_DIST = LICENSE README.md docs/images/timmy.svg \
+    src/openmmg.conf.example \
+    test/run_serial_gateway_integration.sh test/rtu_slave_sim.c \
+    examples/automation.lua.example examples/dedup.lua.example \
+    openwrt/Config.in openwrt/Makefile openwrt/openmmg.config \
+    openwrt/openmmg.init \
+    openwrt/CONTROL/conffiles openwrt/CONTROL/control \
+    openwrt/CONTROL/postinst openwrt/CONTROL/prerm \
+    scripts/build-teltonika-sdk-image \
+    teltonika/Dockerfile teltonika/README.md teltonika/targets.sh \
+    .github/workflows/build-teltonika-packages.yml \
+    .github/workflows/ci.yml
 
 all: config.h
 	$(MAKE) $(AM_MAKEFLAGS) all-recursive

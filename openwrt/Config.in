@@ -1,7 +1,10 @@
 config OPEN_MODBUSGATEWAY_LUA
 	bool "Enable Lua automation support"
 	depends on PACKAGE_open-modbusgateway
+	default n
 	help
-	  Build Lua automation support into open-modbusgateway. This adds the
-	  liblua5.4 runtime dependency. Leave disabled for a smaller gateway without
+	  Build Lua automation support into open-modbusgateway and pass
+	  --enable-lua to configure. The recipe uses the Lua package provided by
+	  the SDK: liblua (Lua 5.1) where available, otherwise luajit2, or the
+	  older packages-feed luajit. Leave disabled for a smaller gateway without
 	  script automation.

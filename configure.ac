@@ -23,6 +23,75 @@ fi
 
 # Check for programs
 AC_PROG_CC
+
+# Enable only compiler/linker hardening flags that this toolchain supports.
+# User-provided flags and toolchain defaults are preserved; these probes are
+# skipped when the corresponding option is already present or unsupported.
+hardening_save_CFLAGS=$CFLAGS
+
+case " $CFLAGS " in
+  *" -fstack-protector-strong "*)
+    AC_MSG_CHECKING([whether C compiler accepts -fstack-protector-strong])
+    AC_MSG_RESULT([already enabled])
+    ;;
+  *)
+    CFLAGS="$hardening_save_CFLAGS -fstack-protector-strong"
+    AC_MSG_CHECKING([whether C compiler accepts -fstack-protector-strong])
+    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[]], [[]])],
+      [AC_MSG_RESULT([yes])],
+      [AC_MSG_RESULT([no])
+       CFLAGS=$hardening_save_CFLAGS])
+    ;;
+esac
+
+fortify_already_defined=no
+AC_COMPILE_IFELSE(
+  [AC_LANG_SOURCE([[
+#ifndef _FORTIFY_SOURCE
+#error _FORTIFY_SOURCE is not defined
+#endif
+]])],
+  [fortify_already_defined=yes],
+  [fortify_already_defined=no])
+
+if test "x$fortify_already_defined" = "xno"; then
+  AC_MSG_CHECKING([whether C compiler accepts -D_FORTIFY_SOURCE=2])
+  hardening_fortify_save_CFLAGS=$CFLAGS
+  CFLAGS="$CFLAGS -D_FORTIFY_SOURCE=2 -Werror"
+  AC_COMPILE_IFELSE(
+    [AC_LANG_PROGRAM([[#include <stdio.h>
+#include <string.h>]],
+      [[char buffer[16];
+        snprintf(buffer, sizeof(buffer), "%s", "test");
+        return buffer[0] == 't' ? 0 : 1;]])],
+    [AC_MSG_RESULT([yes])
+     CFLAGS="$hardening_fortify_save_CFLAGS -D_FORTIFY_SOURCE=2"],
+    [AC_MSG_RESULT([no])
+     CFLAGS=$hardening_fortify_save_CFLAGS])
+else
+  AC_MSG_CHECKING([whether C compiler accepts -D_FORTIFY_SOURCE=2])
+  AC_MSG_RESULT([skipped, already defined])
+fi
+
+AC_MSG_CHECKING([whether linker accepts -Wl,-z,relro,-z,now])
+hardening_relro_save_LDFLAGS=$LDFLAGS
+LDFLAGS="$LDFLAGS -Wl,-z,relro,-z,now"
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[]], [[]])],
+  [AC_MSG_RESULT([yes])],
+  [AC_MSG_RESULT([no])
+   LDFLAGS=$hardening_relro_save_LDFLAGS])
+
+AC_MSG_CHECKING([whether C compiler and linker accept -fPIE -pie])
+hardening_pie_save_CFLAGS=$CFLAGS
+hardening_pie_save_LDFLAGS=$LDFLAGS
+CFLAGS="$CFLAGS -fPIE"
+LDFLAGS="$LDFLAGS -pie"
+AC_LINK_IFELSE([AC_LANG_PROGRAM([[]], [[]])],
+  [AC_MSG_RESULT([yes])],
+  [AC_MSG_RESULT([no])
+   CFLAGS=$hardening_pie_save_CFLAGS
+   LDFLAGS=$hardening_pie_save_LDFLAGS])
+
 PKG_PROG_PKG_CONFIG
 AM_CONDITIONAL([BUILD_TESTS], [test "x$enable_tests" = "xyes"])
 AM_CONDITIONAL([BUILD_LUA], [test "x$enable_lua" = "xyes"])
@@ -31,16 +100,20 @@ if test "x$enable_tests" = "xyes"; then
     AC_MSG_ERROR("required CUnit >= 2.1.3"))
 fi
 if test "x$enable_lua" = "xyes"; then
-  AC_MSG_CHECKING([for Lua 5.1 through 5.4])
+  AC_MSG_CHECKING([for Lua 5.1 through 5.4 or LuaJIT])
   lua_pkg=""
-  for candidate in lua5.4 lua5.3 lua5.2 lua5.1; do
+  # OpenWrt's Lua 5.1 package installs lua.pc and LuaJIT installs luajit.pc;
+  # desktop distributions usually use versioned lua5.x.pc modules.
+  for candidate in lua5.4 lua-5.4 lua5.3 lua-5.3 lua5.2 lua-5.2 \
+                   lua5.1 lua-5.1 lua luajit; do
     if $PKG_CONFIG --exists "$candidate"; then
       lua_pkg="$candidate"
       break
     fi
   done
   if test -z "$lua_pkg"; then
-    AC_MSG_FAILURE([Lua 5.1, 5.2, 5.3, or 5.4 is required with --enable-lua])
+    AC_MSG_RESULT([not found])
+    AC_MSG_FAILURE([Lua 5.1, 5.2, 5.3, 5.4, or LuaJIT is required with --enable-lua])
   fi
   LUA_CFLAGS=`$PKG_CONFIG --cflags "$lua_pkg"`
   LUA_LIBS=`$PKG_CONFIG --libs "$lua_pkg"`
@@ -72,7 +145,8 @@ AC_MSG_CHECKING([whether libmodbus register buffers use uint16_t])
 AC_COMPILE_IFELSE(
   [AC_LANG_PROGRAM([[#include <stdint.h>
 #include <modbus/modbus.h>]],
-    [[uint16_t registers[1]; modbus_read_registers(NULL, 0, 1, registers);]])],
+    [[uint16_t registers[1] = {0};
+      modbus_read_registers(NULL, 0, 1, registers);]])],
   [AC_DEFINE([HAVE_MODBUS_UINT16_REGISTER_BUFFERS], [1],
     [Define when libmodbus register APIs use uint16_t buffers])
    AC_MSG_RESULT([yes])],
@@ -81,7 +155,7 @@ AC_MSG_CHECKING([whether libmodbus bit buffers use uint8_t])
 AC_COMPILE_IFELSE(
   [AC_LANG_PROGRAM([[#include <stdint.h>
 #include <modbus/modbus.h>]],
-    [[uint8_t bits[1]; modbus_write_bits(NULL, 0, 1, bits);]])],
+    [[uint8_t bits[1] = {0}; modbus_write_bits(NULL, 0, 1, bits);]])],
   [AC_DEFINE([HAVE_MODBUS_UINT8_BIT_BUFFERS], [1],
     [Define when libmodbus bit APIs use uint8_t buffers])
    AC_MSG_RESULT([yes])],
@@ -95,9 +169,18 @@ AC_SUBST([MOSQUITTO_CFLAGS])
 AC_SUBST([MOSQUITTO_LIBS])
 AC_SUBST([MOSQUITTO_LDFLAGS])
 
-# Check for headers
+# Check for headers and thread library
 AC_CHECK_HEADERS([pthread.h], dummy=yes,
   AC_MSG_ERROR("required header pthread.h not found"))
+pthread_save_LIBS=$LIBS
+AC_SEARCH_LIBS([pthread_create], [pthread], dummy=yes,
+  AC_MSG_ERROR("required pthread library not found"))
+PTHREAD_LIBS=$ac_cv_search_pthread_create
+if test "x$PTHREAD_LIBS" = "xnone required"; then
+  PTHREAD_LIBS=""
+fi
+LIBS=$pthread_save_LIBS
+AC_SUBST([PTHREAD_LIBS])
 
 AC_CONFIG_HEADERS([config.h])
 AC_CONFIG_FILES([

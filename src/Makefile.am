@@ -11,9 +11,9 @@ else
 openmmg_SOURCES += automation_stub.c
 endif
 
-# mosquitto, modbus, pthread and libconfig
+# mosquitto, modbus, Lua, and pthread
 openmmg_CFLAGS = @MOSQUITTO_CFLAGS@ @MODBUS_CFLAGS@ @LUA_CFLAGS@
-openmmg_LDADD = @MOSQUITTO_LIBS@ @MOSQUITTO_LDFLAGS@ @MODBUS_LIBS@ @MODBUS_LDFLAGS@ @LUA_LIBS@ -lpthread
+openmmg_LDADD = @MOSQUITTO_LIBS@ @MOSQUITTO_LDFLAGS@ @MODBUS_LIBS@ @MODBUS_LDFLAGS@ @LUA_LIBS@ @PTHREAD_LIBS@
 
 AM_LDFLAGS = -s
 AM_CFLAGS = $(CFLAGS)

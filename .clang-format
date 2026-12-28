@@ -1,0 +1,8 @@
+---
+BasedOnStyle: LLVM
+# 4 spaces indentation
+IndentWidth: 4
+AlwaysBreakAfterReturnType: AllDefinitions
+AllowAllParametersOfDeclarationOnNextLine: true
+BinPackArguments: false
+BinPackParameters: false
