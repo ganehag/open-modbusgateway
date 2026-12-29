@@ -6,10 +6,6 @@
 #include "../src/filters.h"
 #include "test.h"
 
-void test_validate_config_max_inflight_requests_bounds(void);
-void test_validate_config_filter_fields(void);
-void test_validate_config_filter_programmatic_targets(void);
-
 // struct to handle expected port and register values
 typedef struct {
     range_u32_t port;
@@ -109,6 +105,7 @@ init_minimal_valid_config(config_t *config) {
     strncpy(config->host, "127.0.0.1", sizeof(config->host) - 1);
     config->port = 1883;
     config->clean_session = 1;
+    config->reconnect_delay = 5;
     config->max_inflight_requests = 20;
     strncpy(config->client_id, "test-client", sizeof(config->client_id) - 1);
     strncpy(
@@ -1138,7 +1135,33 @@ test_config_serial_gateway_id_charset(void) {
     CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "tty\tusb0"),
                     CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
     CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "tty\x01usb0"),
-                    CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
+                    CONFIG_PARSER_ERROR);
+    config_t control_config;
+    memset(&control_config, 0, sizeof(control_config));
+    CU_ASSERT_EQUAL(parse_config_text("config serial_gateway\n"
+                                      "    option id 'ttyusb0'\n"
+                                      "    option device '/dev/tty\x1busb0'\n",
+                                      &control_config),
+                    CONFIG_PARSER_ERROR);
+    config_free_lists(&control_config);
+
+    config_t unicode_config;
+    memset(&unicode_config, 0, sizeof(unicode_config));
+    CU_ASSERT_EQUAL(parse_config_text("config mqtt\n"
+                                      "    option client_id "
+                                      "'gateway-\xe6\x97\xa5'\n",
+                                      &unicode_config),
+                    0);
+    CU_ASSERT_STRING_EQUAL(unicode_config.client_id, "gateway-\xe6\x97\xa5");
+    config_free_lists(&unicode_config);
+
+    memset(&control_config, 0, sizeof(control_config));
+    CU_ASSERT_EQUAL(parse_config_text("config mqtt\n"
+                                      "    option client_id 'bad-\xc2\x9b'\n",
+                                      &control_config),
+                    CONFIG_PARSER_ERROR);
+    config_free_lists(&control_config);
+
     CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "tty/usb0"),
                     CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY);
     CU_ASSERT_EQUAL(parse_serial_gateway_option("id", "tty*"),
@@ -1362,7 +1385,7 @@ test_parse_option_range_ok(void) {
 
 void
 test_parse_option_range_errors(void) {
-    // parse_option_range(char *option_value, range_u32_t *list)
+    // parse_option_range(const char *option_value, range_u32_t *list)
     range_u32_t list[MAX_RANGES];
     config_t config;
     memset(&config, 0, sizeof(config));
@@ -1606,11 +1629,17 @@ test_config_rejects_numeric_hostname_rules(void) {
     CU_ASSERT_FALSE(is_valid_hostname("192.168.1.55"));
     CU_ASSERT_FALSE(is_valid_hostname("999.999.999.999"));
     CU_ASSERT_FALSE(is_valid_hostname("12345"));
+    CU_ASSERT_FALSE(is_valid_hostname("0x7f000001"));
+    CU_ASSERT_FALSE(is_valid_hostname("0x7f.0.0.1"));
+    CU_ASSERT_FALSE(is_valid_hostname("0x7f.1"));
+    CU_ASSERT_FALSE(is_valid_hostname("0177.0.0.1"));
+    CU_ASSERT_FALSE(is_valid_hostname("127.1"));
     CU_ASSERT_TRUE(is_valid_hostname("localhost"));
     CU_ASSERT_TRUE(is_valid_hostname("123.example.com"));
     CU_ASSERT_TRUE(is_valid_hostname("host-1.example.com"));
 
-    const char *bad_hosts[] = {"192.168.1.55", "999.999.999.999", "10.0.0.1"};
+    const char *bad_hosts[] = {
+        "192.168.1.55", "999.999.999.999", "10.0.0.1", "0x7f000001", "0x7f.1"};
     for (size_t i = 0; i < sizeof(bad_hosts) / sizeof(bad_hosts[0]); i++) {
         char text[512];
         snprintf(text,
@@ -1808,7 +1837,7 @@ test_config_canonical_numeric_options(void) {
 
     const char *bad_numbers[] = {"01", "+1", "1a"};
     for (size_t i = 0; i < sizeof(bad_numbers) / sizeof(bad_numbers[0]); i++) {
-        CU_ASSERT_EQUAL(parse_option_range((char *)bad_numbers[i], list),
+        CU_ASSERT_EQUAL(parse_option_range(bad_numbers[i], list),
                         PARSE_RANGE_ERROR_INVALID_NUMBER);
     }
     CU_ASSERT_EQUAL(parse_option_range(" 1", list),
@@ -2157,6 +2186,8 @@ test_validate_config_serial_gateway_fields(void) {
     CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
     memset(gateway.device, 'd', sizeof(gateway.device));
     CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
+    strcpy(gateway.device, "ttyUSB0");
+    CU_ASSERT_NOT_EQUAL(validate_config(&config), 0);
     strcpy(gateway.device, "/dev/ttyUSB0");
 
     gateway.baudrate = 299;
@@ -2489,6 +2520,10 @@ test_validate_config_max_inflight_requests_bounds(void) {
     CU_ASSERT_EQUAL(validate_config(&config), -19);
     config.max_inflight_requests = UINT16_MAX;
     CU_ASSERT_EQUAL(validate_config(&config), -19);
+    config.max_inflight_requests = 20;
+    config.reconnect_delay = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+    CU_ASSERT_EQUAL(config.reconnect_delay, 5);
 
     config_t parsed;
     memset(&parsed, 0, sizeof(parsed));
@@ -2518,6 +2553,21 @@ test_validate_config_filter_fields(void) {
     filter->function_code = 3;
     filter->register_address_min = 1;
     filter->register_address_max = 10;
+    CU_ASSERT_EQUAL(validate_config(&config), 0);
+
+    // Programmatically constructed ranges must have a nonzero, contiguous
+    // prefix and must not ambiguously overlap the IPv4-mapped block.
+    iprange_t saved_range = filter->iprange;
+    memset(&filter->iprange, 0, sizeof(filter->iprange));
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->iprange = saved_range;
+    filter->iprange.netmask.s6_addr[5] = 0;
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->iprange = saved_range;
+    memset(&filter->iprange.ipaddr, 0, sizeof(filter->iprange.ipaddr));
+    CU_ASSERT_EQUAL(cidr_to_netmask(64, &filter->iprange.netmask), 0);
+    CU_ASSERT_EQUAL(validate_config(&config), -16);
+    filter->iprange = saved_range;
     CU_ASSERT_EQUAL(validate_config(&config), 0);
 
     filter->slave_id = 0;

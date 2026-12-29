@@ -1,6 +1,7 @@
 #ifndef REQUEST_H
 #define REQUEST_H
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -17,6 +18,34 @@
 
 // Maximum length of a canonical numeric IPv4/IPv6 string, including NUL.
 #define REQUEST_RESOLVED_IP_LEN 46
+
+#define REQUEST_MAX_TIMEOUT 999U
+#define REQUEST_MAX_SLAVE_ID 247U
+#define REQUEST_MAX_READ_REGISTERS 125U
+#define REQUEST_MAX_WRITE_REGISTERS 123U
+#define REQUEST_MAX_ADDRESS 65535U
+#define REQUEST_MAX_ADDRESS_ONE_BASED 65536U
+
+static inline int
+request_function_is_read(uint8_t function) {
+    return function >= 1 && function <= 4;
+}
+
+static inline int
+request_function_is_write(uint8_t function) {
+    return function == 5 || function == 6 || function == 15 || function == 16;
+}
+
+static inline int
+request_function_is_multi_write(uint8_t function) {
+    return function == 15 || function == 16;
+}
+
+static inline int
+request_function_uses_block_count(uint8_t function) {
+    return request_function_is_read(function) ||
+           request_function_is_multi_write(function);
+}
 
 typedef struct {
     struct mosquitto *mosq;
@@ -37,7 +66,7 @@ typedef struct {
     uint8_t function;
     uint32_t register_addr;
     uint16_t register_count;
-    uint16_t data[125];
+    uint16_t data[REQUEST_MAX_READ_REGISTERS];
     char serial_device[128];
     int serial_baud;
     char serial_parity;
@@ -49,8 +78,7 @@ typedef struct {
     uint8_t response_qos;
     uint8_t response_retain;
     bool internal;
-    size_t transport_lock_index;
-    bool transport_lock_held;
+    pthread_mutex_t *transport_lock;
 } request_t;
 
 #define IP_TYPE_IPV4 0
@@ -67,6 +95,7 @@ char *
 join_regs_str(const size_t datalen, const uint16_t *data, const char *sep);
 
 void *handle_request(void *arg);
+int request_worker_create(pthread_t *thread, request_t *request);
 int request_thread_reserve(void);
 void request_thread_release(void);
 int request_submit_internal(request_t *request);

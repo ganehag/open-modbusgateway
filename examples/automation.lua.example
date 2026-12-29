@@ -46,7 +46,6 @@ local inactivity_ms = 30 * 60 * 1000
 local retry_delay_ms = 60 * 1000
 local last_write_ms
 local reset_target
-local reset_armed = false
 local reset_in_flight = false
 local retry_at_ms
 local watch_generation = 0
@@ -59,7 +58,6 @@ function on_modbus_succeeded(event)
        and watched_register < event.register_address + count then
         last_write_ms = event.timestamp_ms
         reset_target = event.target
-        reset_armed = true
         watch_generation = watch_generation + 1
     end
 end
@@ -68,8 +66,7 @@ end
 -- a slow device cannot block MQTT processing. Failed submissions and internal
 -- writes are retried after retry_delay_ms instead of on every timer tick.
 function on_timer(event)
-    if not reset_armed or reset_in_flight or not reset_target
-       or not last_write_ms then
+    if reset_in_flight or not reset_target or not last_write_ms then
         return
     end
     if event.timestamp_ms - last_write_ms < inactivity_ms then
@@ -106,7 +103,7 @@ function on_internal_write(event)
         -- Only disarm if no newer external write arrived while this reset was
         -- in flight.
         if in_flight_generation == watch_generation then
-            reset_armed = false
+            last_write_ms = nil
         end
     else
         retry_at_ms = event.timestamp_ms + retry_delay_ms

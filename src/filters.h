@@ -54,9 +54,6 @@ void filter_add(filter_t **head, filter_t *filter);
 // free the entire filter array
 void filter_free(filter_t **head);
 
-// debug print a filter
-void filter_print(filter_t *filter);
-
 // function to check if a message matches the content of request_t
 int filter_match(filter_t *head, request_t *request);
 int filter_match_one(filter_t *filter, request_t *request);

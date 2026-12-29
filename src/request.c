@@ -40,7 +40,7 @@
 #include "mqtt_client.h"
 #include "request.h"
 
-uint16_t request_count = 0;
+unsigned int request_count = 0;
 static unsigned int request_limit = DEFAULT_MAX_INFLIGHT_REQUESTS;
 static bool request_shutting_down = false;
 pthread_mutex_t request_count_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -72,12 +72,24 @@ request_ensure_request_count_cond(void) {
 
 #define JOIN_REGS_MAX_BYTES (16U * 1024U * 1024U)
 
-#define SERIAL_TRANSPORT_LOCKS 32
 #define INTERNAL_FAILURE_LOG_BURST 5U
 #define INTERNAL_FAILURE_LOG_WINDOW_MS 1000
 
-static pthread_mutex_t serial_transport_locks[SERIAL_TRANSPORT_LOCKS];
-static pthread_once_t serial_transport_locks_once = PTHREAD_ONCE_INIT;
+typedef struct serial_transport_lock_entry {
+    char *identity;
+    pthread_mutex_t mutex;
+    struct serial_transport_lock_entry *next;
+} serial_transport_lock_entry_t;
+
+#define SERIAL_TRANSPORT_REGISTRY_MAX 256U
+
+static pthread_mutex_t serial_transport_registry_mutex =
+    PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t serial_transport_fallback_mutex =
+    PTHREAD_MUTEX_INITIALIZER;
+static serial_transport_lock_entry_t *serial_transport_registry;
+static size_t serial_transport_registry_count;
+static int serial_transport_registry_failed;
 
 static pthread_mutex_t internal_failure_log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int internal_failure_log_window_ready = 0;
@@ -85,14 +97,25 @@ static int64_t internal_failure_log_window_start_ms = 0;
 static unsigned int internal_failure_log_window_count = 0;
 static unsigned int internal_failure_log_suppressed = 0;
 
+static int request_monotonic_ms(uint64_t *value);
+
+static void
+request_timespec_add_ms(struct timespec *timestamp, unsigned int timeout_ms) {
+    timestamp->tv_sec += (time_t)(timeout_ms / 1000U);
+    timestamp->tv_nsec += (long)(timeout_ms % 1000U) * 1000000L;
+    if (timestamp->tv_nsec >= 1000000000L) {
+        timestamp->tv_sec++;
+        timestamp->tv_nsec -= 1000000000L;
+    }
+}
+
 // Allow a bounded burst of internal-write failure logs per second, returning
 // how many failures were suppressed since the previous emitted log.
 static int
 request_allow_internal_failure_log(unsigned int *suppressed) {
-    struct timespec now;
-    int have_clock = clock_gettime(CLOCK_MONOTONIC, &now) == 0;
-    int64_t now_ms =
-        have_clock ? (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 : 0;
+    uint64_t now_value = 0;
+    int have_clock = request_monotonic_ms(&now_value) == 0;
+    int64_t now_ms = have_clock ? (int64_t)now_value : 0;
 
     pthread_mutex_lock(&internal_failure_log_mutex);
     *suppressed = 0;
@@ -177,25 +200,8 @@ request_modbus_write_bits(modbus_t *ctx,
 #endif
 }
 
-static void
-request_init_serial_transport_locks(void) {
-    for (size_t i = 0; i < SERIAL_TRANSPORT_LOCKS; i++) {
-        pthread_mutex_init(&serial_transport_locks[i], NULL);
-    }
-}
-
-static unsigned long
-request_hash_update(unsigned long hash, const void *data, size_t length) {
-    const unsigned char *bytes = (const unsigned char *)data;
-    for (size_t i = 0; i < length; i++) {
-        hash = ((hash << 5) + hash) + bytes[i];
-    }
-    return hash;
-}
-
-static size_t
-request_serial_transport_lock_index(const request_t *request) {
-    unsigned long hash = 5381;
+static pthread_mutex_t *
+request_serial_transport_lock_for(const request_t *request) {
     char resolved[PATH_MAX];
     const char *identity = request->serial_device;
 
@@ -206,8 +212,54 @@ request_serial_transport_lock_index(const request_t *request) {
         realpath(request->serial_device, resolved) != NULL) {
         identity = resolved;
     }
-    hash = request_hash_update(hash, identity, strlen(identity));
-    return hash % SERIAL_TRANSPORT_LOCKS;
+
+    pthread_mutex_lock(&serial_transport_registry_mutex);
+    for (serial_transport_lock_entry_t *entry = serial_transport_registry;
+         entry != NULL;
+         entry = entry->next) {
+        if (strcmp(entry->identity, identity) == 0) {
+            pthread_mutex_unlock(&serial_transport_registry_mutex);
+            return &entry->mutex;
+        }
+    }
+    if (serial_transport_registry_failed ||
+        serial_transport_registry_count >= SERIAL_TRANSPORT_REGISTRY_MAX) {
+        pthread_mutex_unlock(&serial_transport_registry_mutex);
+        return &serial_transport_fallback_mutex;
+    }
+
+    serial_transport_lock_entry_t *entry = calloc(1, sizeof(*entry));
+    char *identity_copy = entry != NULL ? strdup(identity) : NULL;
+    if (entry == NULL || identity_copy == NULL) {
+        // Once the registry cannot grow, all new identities share the fallback
+        // mutex; existing identities keep their dedicated mutex.
+        serial_transport_registry_failed = 1;
+        goto fallback;
+    }
+    if (pthread_mutex_init(&entry->mutex, NULL) != 0) {
+        serial_transport_registry_failed = 1;
+        goto fallback;
+    }
+    entry->identity = identity_copy;
+    entry->next = serial_transport_registry;
+    serial_transport_registry = entry;
+    serial_transport_registry_count++;
+    pthread_mutex_unlock(&serial_transport_registry_mutex);
+    return &entry->mutex;
+
+fallback:
+    free(identity_copy);
+    free(entry);
+    pthread_mutex_unlock(&serial_transport_registry_mutex);
+    return &serial_transport_fallback_mutex;
+}
+
+static void
+request_record_transport_lock(const request_t *request, pthread_mutex_t *lock) {
+    request_t *mutable_request = (request_t *)request;
+    // Remember the exact mutex so unlock cannot drift if a device symlink is
+    // retargeted or removed while the lock is held.
+    mutable_request->transport_lock = lock;
 }
 
 void
@@ -215,15 +267,9 @@ request_transport_lock(const request_t *request) {
     if (request == NULL || request->format != 1) {
         return;
     }
-    pthread_once(&serial_transport_locks_once,
-                 request_init_serial_transport_locks);
-    size_t index = request_serial_transport_lock_index(request);
-    pthread_mutex_lock(&serial_transport_locks[index]);
-    // Remember the exact mutex so unlock cannot drift if a device symlink is
-    // retargeted or removed while the lock is held.
-    request_t *mutable_request = (request_t *)request;
-    mutable_request->transport_lock_index = index;
-    mutable_request->transport_lock_held = true;
+    pthread_mutex_t *lock = request_serial_transport_lock_for(request);
+    pthread_mutex_lock(lock);
+    request_record_transport_lock(request, lock);
 }
 
 int
@@ -232,18 +278,16 @@ request_transport_lock_until(const request_t *request,
     if (request == NULL || request->format != 1) {
         return 0;
     }
-    pthread_once(&serial_transport_locks_once,
-                 request_init_serial_transport_locks);
-    size_t index = request_serial_transport_lock_index(request);
-    pthread_mutex_t *lock = &serial_transport_locks[index];
+    if (request_is_shutting_down()) {
+        return -1;
+    }
+    pthread_mutex_t *lock = request_serial_transport_lock_for(request);
 
     if (timeout_ms == 0) {
         if (pthread_mutex_trylock(lock) != 0) {
             return -1;
         }
-        request_t *mutable_request = (request_t *)request;
-        mutable_request->transport_lock_index = index;
-        mutable_request->transport_lock_held = true;
+        request_record_transport_lock(request, lock);
         return 0;
     }
 
@@ -251,19 +295,15 @@ request_transport_lock_until(const request_t *request,
     if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
         return -1;
     }
-    deadline.tv_sec += (time_t)(timeout_ms / 1000U);
-    deadline.tv_nsec += (long)(timeout_ms % 1000U) * 1000000L;
-    if (deadline.tv_nsec >= 1000000000L) {
-        deadline.tv_sec++;
-        deadline.tv_nsec -= 1000000000L;
-    }
+    request_timespec_add_ms(&deadline, timeout_ms);
 
     for (;;) {
+        if (request_is_shutting_down()) {
+            return -1;
+        }
         int result = pthread_mutex_trylock(lock);
         if (result == 0) {
-            request_t *mutable_request = (request_t *)request;
-            mutable_request->transport_lock_index = index;
-            mutable_request->transport_lock_held = true;
+            request_record_transport_lock(request, lock);
             return 0;
         }
         if (result != EBUSY && result != EAGAIN) {
@@ -285,7 +325,7 @@ request_transport_lock_until(const request_t *request,
             remaining.tv_sec--;
             remaining.tv_nsec += 1000000000L;
         }
-        struct timespec pause = {0, 1000000L};
+        struct timespec pause = {0, 5000000L};
         if (remaining.tv_sec == 0 && remaining.tv_nsec < pause.tv_nsec) {
             pause = remaining;
         }
@@ -299,24 +339,25 @@ request_transport_unlock(const request_t *request) {
         return;
     }
     request_t *mutable_request = (request_t *)request;
-    if (!mutable_request->transport_lock_held) {
+    if (mutable_request->transport_lock == NULL) {
         return;
     }
-    size_t index = mutable_request->transport_lock_index;
-    if (index < SERIAL_TRANSPORT_LOCKS) {
-        pthread_mutex_unlock(&serial_transport_locks[index]);
-    }
-    mutable_request->transport_lock_held = false;
-    mutable_request->transport_lock_index = 0;
+    pthread_mutex_unlock(mutable_request->transport_lock);
+    mutable_request->transport_lock = NULL;
 }
 
-static uint64_t
-request_monotonic_ms(void) {
+static int
+request_monotonic_ms(uint64_t *value) {
+    if (value == NULL) {
+        return -1;
+    }
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-        return 0;
+        return -1;
     }
-    return (uint64_t)now.tv_sec * 1000ULL + (uint64_t)now.tv_nsec / 1000000ULL;
+    *value =
+        (uint64_t)now.tv_sec * 1000ULL + (uint64_t)now.tv_nsec / 1000000ULL;
+    return 0;
 }
 
 static void
@@ -333,6 +374,100 @@ request_set_failure_reason(char *failure_reason,
     if (failure_reason != NULL && failure_reason_size > 0) {
         snprintf(failure_reason, failure_reason_size, "%s", message);
     }
+}
+
+static void
+request_set_errno_failure_reason(char *failure_reason,
+                                 size_t failure_reason_size,
+                                 const char *prefix,
+                                 int error) {
+    if (failure_reason != NULL && failure_reason_size > 0) {
+        snprintf(failure_reason,
+                 failure_reason_size,
+                 "%s: %s",
+                 prefix,
+                 strerror(error));
+    }
+}
+
+static void
+request_set_modbus_failure_reason(char *failure_reason,
+                                  size_t failure_reason_size) {
+    request_set_failure_reason(
+        failure_reason, failure_reason_size, modbus_strerror(errno));
+}
+
+static int
+request_fail_if_shutting_down(char *failure_reason,
+                              size_t failure_reason_size) {
+    if (!request_is_shutting_down()) {
+        return 0;
+    }
+    request_set_failure_reason(
+        failure_reason, failure_reason_size, "shutting down");
+    return -1;
+}
+
+static int
+request_deadline_remaining_ms(uint64_t deadline_ms,
+                              unsigned int *remaining_ms) {
+    uint64_t now_ms = 0;
+    if (request_monotonic_ms(&now_ms) != 0 || remaining_ms == NULL) {
+        return -1;
+    }
+    if (now_ms >= deadline_ms) {
+        *remaining_ms = 0;
+        return 0;
+    }
+    uint64_t remaining = deadline_ms - now_ms;
+    *remaining_ms = remaining > UINT_MAX ? UINT_MAX : (unsigned int)remaining;
+    return 0;
+}
+
+static int
+request_require_deadline(uint64_t deadline_ms,
+                         unsigned int *remaining_ms,
+                         char *failure_reason,
+                         size_t failure_reason_size) {
+    if (request_fail_if_shutting_down(failure_reason, failure_reason_size) !=
+        0) {
+        return -1;
+    }
+    if (request_deadline_remaining_ms(deadline_ms, remaining_ms) != 0) {
+        request_set_failure_reason(
+            failure_reason, failure_reason_size, "monotonic clock unavailable");
+        return -1;
+    }
+    if (*remaining_ms == 0) {
+        request_set_failure_reason(
+            failure_reason, failure_reason_size, "request timeout expired");
+        return -1;
+    }
+    return 0;
+}
+
+static int
+request_apply_deadline_timeout(modbus_t *ctx,
+                               uint64_t deadline_ms,
+                               char *failure_reason,
+                               size_t failure_reason_size) {
+    unsigned int remaining_ms = 0;
+    if (request_require_deadline(
+            deadline_ms, &remaining_ms, failure_reason, failure_reason_size) !=
+        0) {
+        return -1;
+    }
+    uint32_t seconds = remaining_ms / 1000U;
+    uint32_t microseconds = (remaining_ms % 1000U) * 1000U;
+    if (modbus_set_response_timeout(ctx, seconds, microseconds) == -1 ||
+        // A zero byte timeout makes libmodbus keep using the remaining
+        // response timeout across partial reads instead of resetting a fixed
+        // per-byte timer indefinitely.
+        modbus_set_byte_timeout(ctx, 0, 0) == -1) {
+        request_set_modbus_failure_reason(failure_reason, failure_reason_size);
+        return -1;
+    }
+    return 0;
 }
 
 // Acquire a cross-process advisory exclusive lock on the actual serial device.
@@ -363,17 +498,29 @@ request_serial_device_lock(const request_t *request,
                   O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
-        if (failure_reason != NULL && failure_reason_size > 0) {
-            snprintf(failure_reason,
-                     failure_reason_size,
-                     "unable to open serial device: %s",
-                     strerror(errno));
-        }
+        request_set_errno_failure_reason(failure_reason,
+                                         failure_reason_size,
+                                         "unable to open serial device",
+                                         errno);
         return -1;
     }
 
-    uint64_t deadline = request_monotonic_ms() + timeout_ms;
+    if (request_fail_if_shutting_down(failure_reason, failure_reason_size) !=
+        0) {
+        goto fail;
+    }
+    uint64_t start_ms = 0;
+    if (request_monotonic_ms(&start_ms) != 0) {
+        request_set_failure_reason(
+            failure_reason, failure_reason_size, "monotonic clock unavailable");
+        goto fail;
+    }
+    uint64_t deadline = start_ms + timeout_ms;
     for (;;) {
+        if (request_fail_if_shutting_down(failure_reason,
+                                          failure_reason_size) != 0) {
+            goto fail;
+        }
         if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
             *locked_fd = fd;
             return 0;
@@ -384,27 +531,33 @@ request_serial_device_lock(const request_t *request,
             && lock_error != EWOULDBLOCK
 #endif
             && lock_error != EINTR) {
-            if (failure_reason != NULL && failure_reason_size > 0) {
-                snprintf(failure_reason,
-                         failure_reason_size,
-                         "unable to lock serial device: %s",
-                         strerror(lock_error));
-            }
-            close(fd);
-            return -1;
+            request_set_errno_failure_reason(failure_reason,
+                                             failure_reason_size,
+                                             "unable to lock serial device",
+                                             lock_error);
+            goto fail;
         }
 
-        uint64_t now = request_monotonic_ms();
+        uint64_t now = 0;
+        if (request_monotonic_ms(&now) != 0) {
+            request_set_failure_reason(failure_reason,
+                                       failure_reason_size,
+                                       "monotonic clock unavailable");
+            goto fail;
+        }
         if (now >= deadline) {
             request_set_failure_reason(
                 failure_reason, failure_reason_size, "transport busy");
-            close(fd);
-            return -1;
+            goto fail;
         }
 
         uint64_t remaining = deadline - now;
         request_sleep_ms(remaining < 10 ? (unsigned int)remaining : 10U);
     }
+
+fail:
+    close(fd);
+    return -1;
 }
 
 int
@@ -488,42 +641,72 @@ request_set_inflight_limit(unsigned int limit) {
 
 int
 request_validate_modbus(const request_t *request, int one_based_address) {
-    if (request == NULL || request->timeout == 0 || request->timeout > 999 ||
-        request->slave_id == 0 || request->slave_id > 247 ||
+    uint32_t max_address =
+        one_based_address ? REQUEST_MAX_ADDRESS_ONE_BASED : REQUEST_MAX_ADDRESS;
+    if (request == NULL || request->timeout == 0 ||
+        request->timeout > REQUEST_MAX_TIMEOUT || request->slave_id == 0 ||
+        request->slave_id > REQUEST_MAX_SLAVE_ID ||
         (one_based_address && request->register_addr == 0) ||
-        request->register_addr > (one_based_address ? 65536U : 65535U)) {
+        request->register_addr > max_address) {
         return -1;
     }
 
-    if (request->function != 1 && request->function != 2 &&
-        request->function != 3 && request->function != 4 &&
-        request->function != 5 && request->function != 6 &&
-        request->function != 15 && request->function != 16) {
+    int is_read = request_function_is_read(request->function);
+    if (!is_read && !request_function_is_write(request->function)) {
         return -1;
     }
 
-    if (request->function >= 1 && request->function <= 4) {
-        if (request->register_count == 0 || request->register_count > 125) {
+    if (is_read) {
+        if (request->register_count == 0 ||
+            request->register_count > REQUEST_MAX_READ_REGISTERS) {
             return -1;
         }
-    } else if (request->function == 15 || request->function == 16) {
-        if (request->register_count == 0 || request->register_count > 123) {
+    } else if (request_function_is_multi_write(request->function)) {
+        if (request->register_count == 0 ||
+            request->register_count > REQUEST_MAX_WRITE_REGISTERS) {
             return -1;
         }
     } else if (request->function == 5 && request->register_count > 1) {
         return -1;
     }
 
-    if (request->function <= 4 || request->function == 15 ||
-        request->function == 16) {
+    if (request_function_uses_block_count(request->function)) {
         uint32_t last_address =
             request->register_addr + request->register_count - 1;
-        if (last_address > (one_based_address ? 65536U : 65535U)) {
+        if (last_address > max_address) {
             return -1;
         }
     }
 
     return 0;
+}
+
+static void
+request_fill_shutdown_signal_mask(sigset_t *signals) {
+    sigemptyset(signals);
+    sigaddset(signals, SIGINT);
+    sigaddset(signals, SIGTERM);
+    sigaddset(signals, SIGHUP);
+}
+
+int
+request_worker_create(pthread_t *thread, request_t *request) {
+    if (thread == NULL || request == NULL) {
+        return EINVAL;
+    }
+    sigset_t blocked_signals;
+    sigset_t previous_mask;
+    request_fill_shutdown_signal_mask(&blocked_signals);
+    // Block process-directed signals before creating the worker so they can
+    // never be delivered to a newly started worker before it masks them.
+    int mask_result =
+        pthread_sigmask(SIG_BLOCK, &blocked_signals, &previous_mask);
+    if (mask_result != 0) {
+        return mask_result;
+    }
+    int create_result = pthread_create(thread, NULL, &handle_request, request);
+    (void)pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
+    return create_result;
 }
 
 int
@@ -535,7 +718,7 @@ request_submit_internal(request_t *request) {
         return -1;
     }
     pthread_t thread;
-    if (pthread_create(&thread, NULL, &handle_request, request) != 0) {
+    if (request_worker_create(&thread, request) != 0) {
         request_thread_release();
         return -1;
     }
@@ -567,21 +750,12 @@ request_wait_for_completion(unsigned int timeout_ms) {
     if (clock_gettime(clock_id, &deadline) != 0) {
         return -1;
     }
-    deadline.tv_sec += timeout_ms / 1000;
-    deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-    if (deadline.tv_nsec >= 1000000000L) {
-        deadline.tv_sec++;
-        deadline.tv_nsec -= 1000000000L;
-    }
+    request_timespec_add_ms(&deadline, timeout_ms);
 
     pthread_mutex_lock(&request_count_mutex);
     while (request_count > 0) {
         int result = pthread_cond_timedwait(
             &request_count_cond, &request_count_mutex, &deadline);
-        if (result == ETIMEDOUT) {
-            pthread_mutex_unlock(&request_count_mutex);
-            return -1;
-        }
         if (result != 0) {
             pthread_mutex_unlock(&request_count_mutex);
             return -1;
@@ -653,57 +827,105 @@ request_readback_mismatch(char *failure_reason,
 }
 
 static int
+request_verify_read_result(int read_result,
+                           int expected,
+                           int read_errno,
+                           char *failure_reason,
+                           size_t failure_reason_size) {
+    if (read_result == -1) {
+        snprintf(failure_reason,
+                 failure_reason_size,
+                 "readback failed: %s",
+                 modbus_strerror(read_errno));
+        return -1;
+    }
+    if (read_result != expected) {
+        snprintf(failure_reason,
+                 failure_reason_size,
+                 "readback failed: incomplete Modbus response");
+        return -1;
+    }
+    return 0;
+}
+
+static int
+request_expected_result_count(const request_t *request) {
+    return request->function == 5 || request->function == 6
+               ? 1
+               : request->register_count;
+}
+
+static int
 request_verify_write(modbus_t *ctx,
                      const request_t *request,
                      uint8_t *coil_data,
                      char *failure_reason,
                      size_t failure_reason_size) {
-    uint16_t readback[125];
+    uint16_t readback[REQUEST_MAX_READ_REGISTERS];
+    int expected = request_expected_result_count(request);
     int read_result = -1;
 
     switch (request->function) {
-    case 5: {
+    case 5:
         read_result =
             modbus_read_bits(ctx, (int)request->register_addr, 1, coil_data);
-        if (read_result == -1) {
-            snprintf(failure_reason,
-                     failure_reason_size,
-                     "readback failed: %s",
-                     modbus_strerror(errno));
-            return -1;
-        }
-        if (read_result != 1) {
-            snprintf(failure_reason,
-                     failure_reason_size,
-                     "readback failed: incomplete Modbus response");
-            return -1;
-        }
-        uint16_t expected = request->register_count > 0 ? 1 : 0;
-        uint16_t actual = coil_data[0] != 0 ? 1 : 0;
-        if (actual != expected) {
-            return request_readback_mismatch(failure_reason,
-                                             failure_reason_size,
-                                             request->register_addr,
-                                             expected);
-        }
-        return 0;
-    }
+        break;
     case 6:
         read_result = request_modbus_read_registers(
             ctx, (int)request->register_addr, 1, readback);
-        if (read_result == -1) {
-            snprintf(failure_reason,
-                     failure_reason_size,
-                     "readback failed: %s",
-                     modbus_strerror(errno));
-            return -1;
+        break;
+    case 15:
+        read_result = modbus_read_bits(ctx,
+                                       (int)request->register_addr,
+                                       request->register_count,
+                                       coil_data);
+        break;
+    case 16:
+        read_result = request_modbus_read_registers(ctx,
+                                                    (int)request->register_addr,
+                                                    request->register_count,
+                                                    readback);
+        break;
+    default:
+        snprintf(failure_reason,
+                 failure_reason_size,
+                 "readback failed: unsupported function");
+        return -1;
+    }
+
+    if (request_verify_read_result(read_result,
+                                   expected,
+                                   errno,
+                                   failure_reason,
+                                   failure_reason_size) != 0) {
+        return -1;
+    }
+
+    if (request->function == 5) {
+        uint16_t expected_bit = request->register_count > 0 ? 1 : 0;
+        uint16_t actual_bit = coil_data[0] != 0 ? 1 : 0;
+        if (actual_bit != expected_bit) {
+            return request_readback_mismatch(failure_reason,
+                                             failure_reason_size,
+                                             request->register_addr,
+                                             expected_bit);
         }
-        if (read_result != 1) {
-            snprintf(failure_reason,
-                     failure_reason_size,
-                     "readback failed: incomplete Modbus response");
-            return -1;
+        return 0;
+    }
+    if (request->function == 15) {
+        for (uint16_t i = 0; i < request->register_count; i++) {
+            uint16_t expected_coil = request->data[i] != 0 ? 1 : 0;
+            uint16_t actual_coil = coil_data[i] != 0 ? 1 : 0;
+            if (actual_coil != expected_coil) {
+                return request_readback_mismatch(failure_reason,
+                                                 failure_reason_size,
+                                                 request->register_addr + i,
+                                                 expected_coil);
+            }
         }
+        return 0;
+    }
+    if (request->function == 6) {
         if (readback[0] != request->register_count) {
             return request_readback_mismatch(failure_reason,
                                              failure_reason_size,
@@ -711,187 +933,151 @@ request_verify_write(modbus_t *ctx,
                                              request->register_count);
         }
         return 0;
-    case 15:
-        read_result = modbus_read_bits(ctx,
-                                       (int)request->register_addr,
-                                       request->register_count,
-                                       coil_data);
-        if (read_result == -1) {
-            snprintf(failure_reason,
-                     failure_reason_size,
-                     "readback failed: %s",
-                     modbus_strerror(errno));
-            return -1;
-        }
-        if (read_result != request->register_count) {
-            snprintf(failure_reason,
-                     failure_reason_size,
-                     "readback failed: incomplete Modbus response");
-            return -1;
-        }
-        for (uint16_t i = 0; i < request->register_count; i++) {
-            uint16_t expected = request->data[i] != 0 ? 1 : 0;
-            uint16_t actual = coil_data[i] != 0 ? 1 : 0;
-            if (actual != expected) {
-                return request_readback_mismatch(failure_reason,
-                                                 failure_reason_size,
-                                                 request->register_addr + i,
-                                                 expected);
-            }
-        }
-        return 0;
-    case 16:
-        read_result = request_modbus_read_registers(ctx,
-                                                    (int)request->register_addr,
-                                                    request->register_count,
-                                                    readback);
-        if (read_result == -1) {
-            snprintf(failure_reason,
-                     failure_reason_size,
-                     "readback failed: %s",
-                     modbus_strerror(errno));
-            return -1;
-        }
-        if (read_result != request->register_count) {
-            snprintf(failure_reason,
-                     failure_reason_size,
-                     "readback failed: incomplete Modbus response");
-            return -1;
-        }
-        for (uint16_t i = 0; i < request->register_count; i++) {
-            if (readback[i] != request->data[i]) {
-                return request_readback_mismatch(failure_reason,
-                                                 failure_reason_size,
-                                                 request->register_addr + i,
-                                                 request->data[i]);
-            }
-        }
-        return 0;
-    default:
-        snprintf(failure_reason,
-                 failure_reason_size,
-                 "readback failed: unsupported function");
-        return -1;
     }
+    for (uint16_t i = 0; i < request->register_count; i++) {
+        if (readback[i] != request->data[i]) {
+            return request_readback_mismatch(failure_reason,
+                                             failure_reason_size,
+                                             request->register_addr + i,
+                                             request->data[i]);
+        }
+    }
+    return 0;
 }
 
-void *
-handle_request(void *arg) {
-    modbus_t *ctx = NULL;
-    request_t *req = (request_t *)arg;
-    int succeeded = 0;
-    int transport_locked = 0;
-    int serial_lock_fd = -1;
-    char failure_reason[128] = "request failed";
-
-    // Worker threads inherit the main unblocked signal mask. Block shutdown
-    // signals here so process-directed SIGINT/SIGTERM/SIGHUP are delivered to
-    // the main thread, which owns signal handling, log reopen, and shutdown.
-    sigset_t blocked_signals;
-    sigemptyset(&blocked_signals);
-    sigaddset(&blocked_signals, SIGINT);
-    sigaddset(&blocked_signals, SIGTERM);
-    sigaddset(&blocked_signals, SIGHUP);
-    pthread_sigmask(SIG_BLOCK, &blocked_signals, NULL);
-
-    pthread_detach(pthread_self());
-
-    // Emit verbose acceptance from the worker so a failed pthread_create never
-    // reports ACCEPTED, and ACCEPTED is always published before the final
-    // OK/ERROR reply.
-    if (!req->internal && (req->flags & REQUEST_FLAG_VERBOSE) != 0) {
-        mqtt_reply_state(req->mosq,
-                         req->response_topic,
-                         req->cookie,
-                         "ACCEPTED",
-                         req->response_qos,
-                         false);
+static void
+request_log_internal_failure(const request_t *req, const char *failure_reason) {
+    unsigned int suppressed = 0;
+    if (!request_allow_internal_failure_log(&suppressed)) {
+        return;
     }
+    char suppressed_note[48] = "";
+    if (suppressed > 0) {
+        snprintf(suppressed_note,
+                 sizeof(suppressed_note),
+                 " (%u similar failure(s) suppressed)",
+                 suppressed);
+    }
+    flog(NULL,
+         "internal Modbus request failed (function %hhu, address %u, count "
+         "%hu): %s%s\n",
+         req->function,
+         req->register_addr + 1,
+         req->register_count,
+         failure_reason,
+         suppressed_note);
+}
 
+static int
+request_open_modbus(request_t *req,
+                    uint64_t deadline_ms,
+                    modbus_t **ctx_out,
+                    int *serial_lock_fd,
+                    char *failure_reason,
+                    size_t failure_reason_size) {
+    modbus_t *ctx = NULL;
+    *ctx_out = NULL;
     if (req->format == 1) {
-        unsigned int timeout_ms = (unsigned int)req->timeout * 1000U;
-        uint64_t lock_deadline = request_monotonic_ms() + timeout_ms;
-        if (request_transport_lock_until(req, timeout_ms) != 0) {
-            snprintf(
-                failure_reason, sizeof(failure_reason), "%s", "transport busy");
-            goto modbus_cleanup;
+        unsigned int remaining_ms = 0;
+        if (request_require_deadline(deadline_ms,
+                                     &remaining_ms,
+                                     failure_reason,
+                                     failure_reason_size) != 0) {
+            return -1;
         }
-        transport_locked = 1;
-
-        uint64_t now = request_monotonic_ms();
-        unsigned int remaining_ms =
-            now >= lock_deadline ? 0U : (unsigned int)(lock_deadline - now);
+        if (request_transport_lock_until(req, remaining_ms) != 0) {
+            request_set_failure_reason(failure_reason,
+                                       failure_reason_size,
+                                       request_is_shutting_down()
+                                           ? "shutting down"
+                                           : "transport busy");
+            return -1;
+        }
+        if (request_require_deadline(deadline_ms,
+                                     &remaining_ms,
+                                     failure_reason,
+                                     failure_reason_size) != 0) {
+            return -1;
+        }
         if (request_serial_device_lock(req,
                                        remaining_ms,
-                                       &serial_lock_fd,
+                                       serial_lock_fd,
                                        failure_reason,
-                                       sizeof(failure_reason)) != 0) {
-            goto modbus_cleanup;
+                                       failure_reason_size) != 0) {
+            return -1;
         }
         char serial_path[64];
         if (request_serial_device_locked_path(
-                serial_lock_fd, serial_path, sizeof(serial_path)) != 0) {
-            snprintf(failure_reason,
-                     sizeof(failure_reason),
-                     "%s",
-                     "unable to resolve locked serial device");
-            goto modbus_cleanup;
+                *serial_lock_fd, serial_path, sizeof(serial_path)) != 0) {
+            request_set_failure_reason(
+                failure_reason,
+                failure_reason_size,
+                "unable to resolve locked serial device");
+            return -1;
         }
         ctx = request_modbus_new_rtu_path(req, serial_path);
     } else {
         if (req->ip_type == IP_TYPE_HOSTNAME && req->resolved_ip[0] == '\0') {
-            snprintf(failure_reason,
-                     sizeof(failure_reason),
-                     "%s",
-                     "unresolved hostname target");
-            goto modbus_cleanup;
+            request_set_failure_reason(failure_reason,
+                                       failure_reason_size,
+                                       "unresolved hostname target");
+            return -1;
         }
         const char *target =
             req->resolved_ip[0] != '\0' ? req->resolved_ip : req->ip;
         ctx = modbus_new_tcp_pi(target, req->port);
     }
 
+    *ctx_out = ctx;
     if (ctx == NULL) {
-        snprintf(failure_reason,
-                 sizeof(failure_reason),
-                 "%s",
-                 modbus_strerror(errno));
-        goto modbus_cleanup;
+        request_set_modbus_failure_reason(failure_reason, failure_reason_size);
+        return -1;
     }
 
-    // libmodbus also uses the response timeout for TCP connect attempts, so
-    // configure it before connecting.
-    if (modbus_set_response_timeout(ctx, req->timeout, 0) == -1 ||
-        modbus_set_slave(ctx, req->slave_id) == -1) {
-        snprintf(failure_reason,
-                 sizeof(failure_reason),
-                 "%s",
-                 modbus_strerror(errno));
-        goto modbus_cleanup;
+    // libmodbus uses the response timeout for TCP connect attempts and each
+    // subsequent transaction, so refresh it from the shared request deadline
+    // before every blocking phase.
+    if (request_apply_deadline_timeout(
+            ctx, deadline_ms, failure_reason, failure_reason_size) != 0) {
+        return -1;
+    }
+    if (modbus_set_slave(ctx, req->slave_id) == -1) {
+        request_set_modbus_failure_reason(failure_reason, failure_reason_size);
+        return -1;
     }
     if (modbus_connect(ctx) == -1) {
-        snprintf(failure_reason,
-                 sizeof(failure_reason),
-                 "%s",
-                 modbus_strerror(errno));
-        goto modbus_cleanup;
+        request_set_modbus_failure_reason(failure_reason, failure_reason_size);
+        return -1;
     }
+    if (request_apply_deadline_timeout(
+            ctx, deadline_ms, failure_reason, failure_reason_size) != 0) {
+        return -1;
+    }
+    return 0;
+}
 
-    uint8_t coil_data[125];
+static int
+request_execute_modbus(modbus_t *ctx,
+                       request_t *req,
+                       uint64_t deadline_ms,
+                       char *failure_reason,
+                       size_t failure_reason_size) {
+    uint8_t coil_data[REQUEST_MAX_READ_REGISTERS] = {0};
     int register_addr = (int)req->register_addr;
     int result = -1;
+
     switch (req->function) {
     case 1:
-        result = modbus_read_bits(
-            ctx, register_addr, req->register_count, coil_data);
-        for (int i = 0; result != -1 && i < req->register_count; i++)
-            req->data[i] = coil_data[i];
-        break;
     case 2:
-        result = modbus_read_input_bits(
-            ctx, register_addr, req->register_count, coil_data);
-        for (int i = 0; result != -1 && i < req->register_count; i++)
+        result = req->function == 1
+                     ? modbus_read_bits(
+                           ctx, register_addr, req->register_count, coil_data)
+                     : modbus_read_input_bits(
+                           ctx, register_addr, req->register_count, coil_data);
+        for (int i = 0; result != -1 && i < result && i < req->register_count;
+             i++) {
             req->data[i] = coil_data[i];
+        }
         break;
     case 3:
         result = request_modbus_read_registers(
@@ -909,8 +1095,9 @@ handle_request(void *arg) {
         result = modbus_write_register(ctx, register_addr, req->register_count);
         break;
     case 15:
-        for (int i = 0; i < req->register_count; i++)
+        for (int i = 0; i < req->register_count; i++) {
             coil_data[i] = req->data[i] > 0 ? TRUE : FALSE;
+        }
         result = request_modbus_write_bits(
             ctx, register_addr, req->register_count, coil_data);
         break;
@@ -919,28 +1106,85 @@ handle_request(void *arg) {
             ctx, register_addr, req->register_count, req->data);
         break;
     default:
-        snprintf(
-            failure_reason, sizeof(failure_reason), "invalid Modbus function");
-        goto modbus_cleanup;
+        request_set_failure_reason(
+            failure_reason, failure_reason_size, "invalid Modbus function");
+        return -1;
     }
     if (result == -1) {
-        snprintf(failure_reason,
-                 sizeof(failure_reason),
-                 "%s",
-                 modbus_strerror(errno));
+        request_set_modbus_failure_reason(failure_reason, failure_reason_size);
+        return -1;
+    }
+    if (result != request_expected_result_count(req)) {
+        request_set_failure_reason(
+            failure_reason, failure_reason_size, "incomplete Modbus response");
+        return -1;
+    }
+    if ((req->flags & REQUEST_FLAG_VERIFY) != 0) {
+        if (request_apply_deadline_timeout(
+                ctx, deadline_ms, failure_reason, failure_reason_size) != 0 ||
+            request_verify_write(
+                ctx, req, coil_data, failure_reason, failure_reason_size) !=
+                0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+void *
+handle_request(void *arg) {
+    modbus_t *ctx = NULL;
+    request_t *req = (request_t *)arg;
+    int succeeded = 0;
+    int serial_lock_fd = -1;
+    char failure_reason[128] = "request failed";
+
+    // Worker threads inherit the main unblocked signal mask. Block shutdown
+    // signals here so process-directed SIGINT/SIGTERM/SIGHUP are delivered to
+    // the main thread, which owns signal handling, log reopen, and shutdown.
+    sigset_t blocked_signals;
+    request_fill_shutdown_signal_mask(&blocked_signals);
+    pthread_sigmask(SIG_BLOCK, &blocked_signals, NULL);
+
+    pthread_detach(pthread_self());
+
+    uint64_t deadline_ms = 0;
+    if (request_monotonic_ms(&deadline_ms) != 0) {
+        request_set_failure_reason(failure_reason,
+                                   sizeof(failure_reason),
+                                   "monotonic clock unavailable");
         goto modbus_cleanup;
     }
-    int expected_result =
-        req->function == 5 || req->function == 6 ? 1 : req->register_count;
-    if (result != expected_result) {
-        snprintf(failure_reason,
-                 sizeof(failure_reason),
-                 "incomplete Modbus response");
+    deadline_ms += (uint64_t)req->timeout * 1000U;
+
+    // Emit verbose acceptance from the worker so a failed pthread_create never
+    // reports ACCEPTED, and ACCEPTED is always published before the final
+    // OK/ERROR reply.
+    if (!req->internal && (req->flags & REQUEST_FLAG_VERBOSE) != 0) {
+        mqtt_reply_state(req->mosq,
+                         req->response_topic,
+                         req->cookie,
+                         "ACCEPTED",
+                         req->response_qos,
+                         false);
+    }
+
+    if (request_fail_if_shutting_down(failure_reason, sizeof(failure_reason)) !=
+        0) {
         goto modbus_cleanup;
     }
-    if ((req->flags & REQUEST_FLAG_VERIFY) != 0 &&
-        request_verify_write(
-            ctx, req, coil_data, failure_reason, sizeof(failure_reason)) != 0) {
+
+    if (request_open_modbus(req,
+                            deadline_ms,
+                            &ctx,
+                            &serial_lock_fd,
+                            failure_reason,
+                            sizeof(failure_reason)) != 0) {
+        goto modbus_cleanup;
+    }
+    if (request_execute_modbus(
+            ctx, req, deadline_ms, failure_reason, sizeof(failure_reason)) !=
+        0) {
         goto modbus_cleanup;
     }
     succeeded = 1;
@@ -952,27 +1196,7 @@ modbus_cleanup:
     // from flooding the gateway log; suppressed counts are reported on the
     // next emitted failure log.
     if (req->internal && !succeeded) {
-        unsigned int suppressed = 0;
-        if (request_allow_internal_failure_log(&suppressed)) {
-            if (suppressed > 0) {
-                flog(NULL,
-                     "internal Modbus request failed (function %hhu, address "
-                     "%u, count %hu): %s (%u similar failure(s) suppressed)\n",
-                     req->function,
-                     req->register_addr + 1,
-                     req->register_count,
-                     failure_reason,
-                     suppressed);
-            } else {
-                flog(NULL,
-                     "internal Modbus request failed (function %hhu, address "
-                     "%u, count %hu): %s\n",
-                     req->function,
-                     req->register_addr + 1,
-                     req->register_count,
-                     failure_reason);
-            }
-        }
+        request_log_internal_failure(req, failure_reason);
     }
     // Modbus clean-up
     if (ctx != NULL) {
@@ -982,9 +1206,7 @@ modbus_cleanup:
     if (serial_lock_fd >= 0) {
         request_serial_device_unlock(serial_lock_fd);
     }
-    if (transport_locked) {
-        request_transport_unlock(req);
-    }
+    request_transport_unlock(req);
 
     automation_queue_modbus_result(req, succeeded, failure_reason);
 

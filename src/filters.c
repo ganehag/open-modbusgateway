@@ -24,6 +24,7 @@
 #include <string.h>
 #include <strings.h>
 
+#include "canonical_uint.h"
 #include "filters.h"
 #include "iprange.h"
 #include "request.h"
@@ -35,9 +36,6 @@ filter_new(void) {
     if (!filter) {
         return NULL;
     }
-
-    // set defaults
-    filter->next = NULL;
 
     return filter;
 }
@@ -93,10 +91,26 @@ request_clear_resolved_ip(request_t *request) {
 }
 
 static int
-filter_select_pinned_address(const filter_t *filter,
-                             char *selected,
-                             size_t selected_size,
-                             uint8_t *selected_type) {
+filter_format_pinned_address(int family,
+                             const char *candidate,
+                             char *output,
+                             size_t output_size) {
+    union {
+        struct in_addr ipv4;
+        struct in6_addr ipv6;
+    } address;
+    void *storage =
+        family == AF_INET ? (void *)&address.ipv4 : (void *)&address.ipv6;
+    if (inet_pton(family, candidate, storage) != 1) {
+        return -1;
+    }
+    return inet_ntop(family, storage, output, (socklen_t)output_size) != NULL
+               ? 0
+               : -1;
+}
+
+static int
+filter_select_pinned_address(const filter_t *filter, request_t *request) {
     if (filter->pinned_address_count == 0 ||
         filter->pinned_address_count > FILTER_MAX_PINNED_ADDRESSES) {
         return -1;
@@ -105,44 +119,36 @@ filter_select_pinned_address(const filter_t *filter,
     for (size_t i = 0; i < filter->pinned_address_count; i++) {
         const char *candidate = filter->pinned_addresses[i];
         uint8_t type = filter->pinned_address_types[i];
-        struct in_addr ipv4;
-        struct in6_addr ipv6;
-
-        if (memchr(candidate, '\0', FILTER_PINNED_ADDRESS_LEN) == NULL) {
+        int family = type == IP_TYPE_IPV4
+                         ? AF_INET
+                         : (type == IP_TYPE_IPV6 ? AF_INET6 : -1);
+        if (family < 0 ||
+            memchr(candidate, '\0', FILTER_PINNED_ADDRESS_LEN) == NULL) {
             continue;
         }
-        if (type == IP_TYPE_IPV4 && inet_pton(AF_INET, candidate, &ipv4) == 1) {
-            if (inet_ntop(AF_INET, &ipv4, selected, (socklen_t)selected_size) !=
-                NULL) {
-                *selected_type = IP_TYPE_IPV4;
-                return 0;
-            }
-        } else if (type == IP_TYPE_IPV6 &&
-                   inet_pton(AF_INET6, candidate, &ipv6) == 1) {
-            if (inet_ntop(
-                    AF_INET6, &ipv6, selected, (socklen_t)selected_size) !=
-                NULL) {
-                *selected_type = IP_TYPE_IPV6;
-                return 0;
-            }
+        if (filter_format_pinned_address(family,
+                                         candidate,
+                                         request->resolved_ip,
+                                         sizeof(request->resolved_ip)) == 0) {
+            request->resolved_ip_type = type;
+            return 0;
         }
     }
-
     return -1;
 }
 
 static int
-parse_request_port(const char *port, uint16_t *parsed_port) {
+parse_request_port(const char *port, size_t port_size, uint16_t *parsed_port) {
     // Match mqtt_client canonical request-port validation: decimal digits only,
     // no leading zeros or signs, and a value within 1..UINT16_MAX.
-    if (parsed_port == NULL || port == NULL || port[0] < '1' || port[0] > '9' ||
-        strspn(port, "0123456789") != strlen(port)) {
+    if (parsed_port == NULL || port == NULL || port_size == 0 ||
+        memchr(port, '\0', port_size) == NULL) {
         return -1;
     }
 
-    char *end = NULL;
+    const char *end = NULL;
     errno = 0;
-    unsigned long value = strtoul(port, &end, 10);
+    uint32_t value = strto_uint32(port, &end, 10);
     if (errno != 0 || end == port || *end != '\0' || value == 0 ||
         value > UINT16_MAX) {
         return -1;
@@ -156,9 +162,7 @@ static int
 request_fits_register_range(const filter_t *filter, const request_t *request) {
     uint32_t end = request->register_addr;
 
-    if (request->function == 1 || request->function == 2 ||
-        request->function == 3 || request->function == 4 ||
-        request->function == 15 || request->function == 16) {
+    if (request_function_uses_block_count(request->function)) {
         if (request->register_count == 0) {
             return -1;
         }
@@ -181,35 +185,30 @@ filter_match(filter_t *head, request_t *request) {
         return -1;
     }
     request_clear_resolved_ip(request);
-    filter_t *current = head;
-
-    if (current == NULL) {
+    if (head == NULL) {
         return -1;
     }
 
-    while (current != NULL) {
-        if (request->format == 0) {
-            if (!current->applies_tcp) {
-                current = current->next;
-                continue;
-            }
-            if (filter_match_one(current, request) == 0) {
+    if (request->format == 0) {
+        for (filter_t *current = head; current != NULL;
+             current = current->next) {
+            if (current->applies_tcp &&
+                filter_match_tcp(current, request) == 0) {
                 return 0;
             }
-        } else if (request->format == 1) {
-            if (!current->applies_serial) {
-                current = current->next;
-                continue;
-            }
-            if (filter_match_serial(current, request) == 0) {
-                return 0;
-            }
-        } else {
-            return -1;
         }
-        current = current->next;
+        return -1;
     }
-
+    if (request->format == 1) {
+        for (filter_t *current = head; current != NULL;
+             current = current->next) {
+            if (current->applies_serial &&
+                filter_match_serial(current, request) == 0) {
+                return 0;
+            }
+        }
+        return -1;
+    }
     return -1;
 }
 
@@ -228,12 +227,24 @@ filter_match_one(filter_t *filter, request_t *request) {
 }
 
 static int
+filter_matches_modbus_fields(const filter_t *filter, const request_t *request) {
+    return filter->slave_id == request->slave_id &&
+                   filter->function_code == request->function &&
+                   request_fits_register_range(filter, request) == 0
+               ? 0
+               : -1;
+}
+
+static int
 filter_match_tcp(filter_t *filter, request_t *request) {
     char ip[sizeof("::ffff:") + sizeof(request->ip)];
     memset(ip, 0, sizeof(ip));
     int match_hostname = 0;
 
-    request_clear_resolved_ip(request);
+    if (memchr(request->ip, '\0', sizeof(request->ip)) == NULL ||
+        memchr(request->port, '\0', sizeof(request->port)) == NULL) {
+        return -1;
+    }
 
     if (filter->has_ip_range) {
         if (request->ip_type == IP_TYPE_IPV4) {
@@ -270,35 +281,19 @@ filter_match_tcp(filter_t *filter, request_t *request) {
         return -1;
     }
     uint16_t port = 0;
-    if (parse_request_port(request->port, &port) != 0) {
+    if (parse_request_port(request->port, sizeof(request->port), &port) != 0) {
         return -1;
     }
     if (port < filter->port_min || port > filter->port_max) {
         return -1;
     }
 
-    if (filter->slave_id != request->slave_id) {
+    if (filter_matches_modbus_fields(filter, request) != 0) {
         return -1;
     }
 
-    if (filter->function_code != request->function) {
+    if (match_hostname && filter_select_pinned_address(filter, request) != 0) {
         return -1;
-    }
-
-    if (request_fits_register_range(filter, request) != 0) {
-        return -1;
-    }
-
-    if (match_hostname) {
-        char selected[REQUEST_RESOLVED_IP_LEN];
-        uint8_t selected_type = 0;
-        memset(selected, 0, sizeof(selected));
-        if (filter_select_pinned_address(
-                filter, selected, sizeof(selected), &selected_type) != 0) {
-            return -1;
-        }
-        memcpy(request->resolved_ip, selected, sizeof(request->resolved_ip));
-        request->resolved_ip_type = selected_type;
     }
 
     return 0;
@@ -306,64 +301,19 @@ filter_match_tcp(filter_t *filter, request_t *request) {
 
 static int
 filter_match_serial(filter_t *filter, request_t *request) {
-    if (filter->serial_id[0] != '\0' && strcmp(filter->serial_id, "*") != 0 &&
-        strncmp(filter->serial_id,
-                request->serial_id,
-                sizeof(filter->serial_id)) != 0) {
+    if (memchr(filter->serial_id, '\0', sizeof(filter->serial_id)) == NULL ||
+        memchr(request->serial_id, '\0', sizeof(request->serial_id)) == NULL) {
         return -1;
     }
-
-    if (filter->slave_id != request->slave_id) {
-        return -1;
-    }
-
-    if (filter->function_code != request->function) {
-        return -1;
-    }
-
-    if (request_fits_register_range(filter, request) != 0) {
-        return -1;
-    }
-
-    return 0;
-}
-
-void
-filter_print(filter_t *filter) {
-    char ipaddr[INET6_ADDRSTRLEN];
-    memset(ipaddr, 0, sizeof(ipaddr));
-
-    char netmask[INET6_ADDRSTRLEN];
-    memset(netmask, 0, sizeof(netmask));
-
-    if (filter->has_ip_range) {
-        inet_ntop(AF_INET6, &filter->iprange.ipaddr, ipaddr, sizeof(ipaddr));
-        inet_ntop(AF_INET6, &filter->iprange.netmask, netmask, sizeof(netmask));
-    }
-
-    printf("Filter: ");
-    if (filter->applies_tcp && filter->has_ip_range) {
-        printf("%s/%s:%d-%d ",
-               ipaddr,
-               netmask,
-               filter->port_min,
-               filter->port_max);
-    } else if (filter->applies_tcp && filter->has_hostname) {
-        printf("%s", filter->hostname);
-        if (filter->has_port_range) {
-            printf(":%d-%d", filter->port_min, filter->port_max);
+    // Only the explicit "*" selector is a wildcard; empty IDs fail closed.
+    if (strcmp(filter->serial_id, "*") != 0) {
+        if (filter->serial_id[0] == '\0' ||
+            strncmp(filter->serial_id,
+                    request->serial_id,
+                    sizeof(filter->serial_id)) != 0) {
+            return -1;
         }
-        printf(" ");
     }
-    if (filter->applies_serial) {
-        printf("serial_id: %s ",
-               filter->serial_id[0] != '\0' ? filter->serial_id : "(any)");
-    }
-    printf("slave_id: %d, function_code: %d, register_address: %u-%u, "
-           "is_last: %d\n",
-           filter->slave_id,
-           filter->function_code,
-           filter->register_address_min,
-           filter->register_address_max,
-           filter->next == NULL);
+
+    return filter_matches_modbus_fields(filter, request);
 }

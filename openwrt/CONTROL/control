@@ -1,9 +1,0 @@
-Package: open-modbusgateway
-Version: 0.4.0
-Depends: libc, libmodbus, libmosquitto-ssl
-Source: https://github.com/ganehag/open-modbusgateway
-SourceName: open-modbusgateway
-License: GPLv3
-Section: net
-Maintainer: Mikael Ganehag Brorsson <mikael.brorsson@gmail.com>
-Description: Open MQTT to Modbus Gateway. Not protocol-compatible with Teltonika's Modbus Gateway.

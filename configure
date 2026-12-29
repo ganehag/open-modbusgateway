@@ -646,10 +646,8 @@ am__EXEEXT_TRUE
 LTLIBOBJS
 LIBOBJS
 PTHREAD_LIBS
-MOSQUITTO_LDFLAGS
 MOSQUITTO_LIBS
 MOSQUITTO_CFLAGS
-MODBUS_LDFLAGS
 MODBUS_LIBS
 MODBUS_CFLAGS
 LUA_LIBS
@@ -4699,10 +4697,6 @@ esac
 fi
 
 
-if test "x$enable_debug" = "xyes"; then
-  CFLAGS="$CFLAGS -g -DDEBUG"
-fi
-
 # Check for programs
 ac_ext=c
 ac_cpp='$CPP $CPPFLAGS'
@@ -5650,23 +5644,29 @@ fi
 
 
 
+if test "x$enable_debug" = "xyes"; then
+  CFLAGS="$CFLAGS -g -DDEBUG"
+fi
+
 # Enable only compiler/linker hardening flags that this toolchain supports.
 # User-provided flags and toolchain defaults are preserved; these probes are
 # skipped when the corresponding option is already present or unsupported.
-hardening_save_CFLAGS=$CFLAGS
 
-case " $CFLAGS " in
-  *" -fstack-protector-strong "*)
-    { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether C compiler accepts -fstack-protector-strong" >&5
+
+
+  case " $CFLAGS " in
+    *" -fstack-protector-strong "*)
+      { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether C compiler accepts -fstack-protector-strong" >&5
 printf %s "checking whether C compiler accepts -fstack-protector-strong... " >&6; }
-    { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: already enabled" >&5
+      { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: already enabled" >&5
 printf "%s\n" "already enabled" >&6; }
-    ;;
-  *)
-    CFLAGS="$hardening_save_CFLAGS -fstack-protector-strong"
-    { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether C compiler accepts -fstack-protector-strong" >&5
+      ;;
+    *)
+      openmmg_hardening_save_CFLAGS=$CFLAGS
+      CFLAGS="$openmmg_hardening_save_CFLAGS -fstack-protector-strong"
+      { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether C compiler accepts -fstack-protector-strong" >&5
 printf %s "checking whether C compiler accepts -fstack-protector-strong... " >&6; }
-    cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+      cat confdefs.h - <<_ACEOF >conftest.$ac_ext
 /* end confdefs.h.  */
 
 int
@@ -5684,12 +5684,13 @@ printf "%s\n" "yes" >&6; }
 else case e in #(
   e) { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
 printf "%s\n" "no" >&6; }
-       CFLAGS=$hardening_save_CFLAGS ;;
+         CFLAGS=$openmmg_hardening_save_CFLAGS ;;
 esac
 fi
 rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
-    ;;
-esac
+      ;;
+  esac
+
 
 fortify_already_defined=no
 cat confdefs.h - <<_ACEOF >conftest.$ac_ext
@@ -5746,6 +5747,84 @@ printf %s "checking whether C compiler accepts -D_FORTIFY_SOURCE=2... " >&6; }
   { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: skipped, already defined" >&5
 printf "%s\n" "skipped, already defined" >&6; }
 fi
+
+
+  case " $CFLAGS " in
+    *" -Werror=format-security "*)
+      { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether C compiler accepts format-security warnings" >&5
+printf %s "checking whether C compiler accepts format-security warnings... " >&6; }
+      { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: already enabled" >&5
+printf "%s\n" "already enabled" >&6; }
+      ;;
+    *)
+      openmmg_hardening_save_CFLAGS=$CFLAGS
+      CFLAGS="$openmmg_hardening_save_CFLAGS -Wformat -Werror=format-security"
+      { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether C compiler accepts format-security warnings" >&5
+printf %s "checking whether C compiler accepts format-security warnings... " >&6; }
+      cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_compile "$LINENO"
+then :
+  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+printf "%s\n" "yes" >&6; }
+else case e in #(
+  e) { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf "%s\n" "no" >&6; }
+         CFLAGS=$openmmg_hardening_save_CFLAGS ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+      ;;
+  esac
+
+
+
+  case " $CFLAGS " in
+    *" -fstack-clash-protection "*)
+      { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether C compiler accepts -fstack-clash-protection" >&5
+printf %s "checking whether C compiler accepts -fstack-clash-protection... " >&6; }
+      { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: already enabled" >&5
+printf "%s\n" "already enabled" >&6; }
+      ;;
+    *)
+      openmmg_hardening_save_CFLAGS=$CFLAGS
+      CFLAGS="$openmmg_hardening_save_CFLAGS -fstack-clash-protection"
+      { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether C compiler accepts -fstack-clash-protection" >&5
+printf %s "checking whether C compiler accepts -fstack-clash-protection... " >&6; }
+      cat confdefs.h - <<_ACEOF >conftest.$ac_ext
+/* end confdefs.h.  */
+
+int
+main (void)
+{
+
+  ;
+  return 0;
+}
+_ACEOF
+if ac_fn_c_try_compile "$LINENO"
+then :
+  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+printf "%s\n" "yes" >&6; }
+else case e in #(
+  e) { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
+printf "%s\n" "no" >&6; }
+         CFLAGS=$openmmg_hardening_save_CFLAGS ;;
+esac
+fi
+rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
+      ;;
+  esac
+
 
 { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether linker accepts -Wl,-z,relro,-z,now" >&5
 printf %s "checking whether linker accepts -Wl,-z,relro,-z,now... " >&6; }
@@ -6132,9 +6211,8 @@ printf "%s\n" "yes" >&6; }
         dummy=yes
 fi
 
-
-
-
+modbus_save_CPPFLAGS=$CPPFLAGS
+CPPFLAGS="$CPPFLAGS $MODBUS_CFLAGS"
 { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether libmodbus RTU uses a flow-control argument" >&5
 printf %s "checking whether libmodbus RTU uses a flow-control argument... " >&6; }
 cat confdefs.h - <<_ACEOF >conftest.$ac_ext
@@ -6220,23 +6298,24 @@ esac
 fi
 rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
 CFLAGS=$modbus_save_CFLAGS
+CPPFLAGS=$modbus_save_CPPFLAGS
 
 # libmosquitto
 
 pkg_failed=no
-{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for libmosquitto >= 1.4" >&5
-printf %s "checking for libmosquitto >= 1.4... " >&6; }
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking for libmosquitto >= 1.6.0" >&5
+printf %s "checking for libmosquitto >= 1.6.0... " >&6; }
 
 if test -n "$MOSQUITTO_CFLAGS"; then
     pkg_cv_MOSQUITTO_CFLAGS="$MOSQUITTO_CFLAGS"
  elif test -n "$PKG_CONFIG"; then
     if test -n "$PKG_CONFIG" && \
-    { { printf "%s\n" "$as_me:${as_lineno-$LINENO}: \$PKG_CONFIG --exists --print-errors \"libmosquitto >= 1.4\""; } >&5
-  ($PKG_CONFIG --exists --print-errors "libmosquitto >= 1.4") 2>&5
+    { { printf "%s\n" "$as_me:${as_lineno-$LINENO}: \$PKG_CONFIG --exists --print-errors \"libmosquitto >= 1.6.0\""; } >&5
+  ($PKG_CONFIG --exists --print-errors "libmosquitto >= 1.6.0") 2>&5
   ac_status=$?
   printf "%s\n" "$as_me:${as_lineno-$LINENO}: \$? = $ac_status" >&5
   test $ac_status = 0; }; then
-  pkg_cv_MOSQUITTO_CFLAGS=`$PKG_CONFIG --cflags "libmosquitto >= 1.4" 2>/dev/null`
+  pkg_cv_MOSQUITTO_CFLAGS=`$PKG_CONFIG --cflags "libmosquitto >= 1.6.0" 2>/dev/null`
 		      test "x$?" != "x0" && pkg_failed=yes
 else
   pkg_failed=yes
@@ -6248,12 +6327,12 @@ if test -n "$MOSQUITTO_LIBS"; then
     pkg_cv_MOSQUITTO_LIBS="$MOSQUITTO_LIBS"
  elif test -n "$PKG_CONFIG"; then
     if test -n "$PKG_CONFIG" && \
-    { { printf "%s\n" "$as_me:${as_lineno-$LINENO}: \$PKG_CONFIG --exists --print-errors \"libmosquitto >= 1.4\""; } >&5
-  ($PKG_CONFIG --exists --print-errors "libmosquitto >= 1.4") 2>&5
+    { { printf "%s\n" "$as_me:${as_lineno-$LINENO}: \$PKG_CONFIG --exists --print-errors \"libmosquitto >= 1.6.0\""; } >&5
+  ($PKG_CONFIG --exists --print-errors "libmosquitto >= 1.6.0") 2>&5
   ac_status=$?
   printf "%s\n" "$as_me:${as_lineno-$LINENO}: \$? = $ac_status" >&5
   test $ac_status = 0; }; then
-  pkg_cv_MOSQUITTO_LIBS=`$PKG_CONFIG --libs "libmosquitto >= 1.4" 2>/dev/null`
+  pkg_cv_MOSQUITTO_LIBS=`$PKG_CONFIG --libs "libmosquitto >= 1.6.0" 2>/dev/null`
 		      test "x$?" != "x0" && pkg_failed=yes
 else
   pkg_failed=yes
@@ -6274,18 +6353,18 @@ else
         _pkg_short_errors_supported=no
 fi
         if test $_pkg_short_errors_supported = yes; then
-                MOSQUITTO_PKG_ERRORS=`$PKG_CONFIG --short-errors --print-errors --cflags --libs "libmosquitto >= 1.4" 2>&1`
+                MOSQUITTO_PKG_ERRORS=`$PKG_CONFIG --short-errors --print-errors --cflags --libs "libmosquitto >= 1.6.0" 2>&1`
         else
-                MOSQUITTO_PKG_ERRORS=`$PKG_CONFIG --print-errors --cflags --libs "libmosquitto >= 1.4" 2>&1`
+                MOSQUITTO_PKG_ERRORS=`$PKG_CONFIG --print-errors --cflags --libs "libmosquitto >= 1.6.0" 2>&1`
         fi
         # Put the nasty error message in config.log where it belongs
         echo "$MOSQUITTO_PKG_ERRORS" >&5
 
-        as_fn_error $? "\"required libmosquitto >= 1.4\"" "$LINENO" 5
+        as_fn_error $? "\"required libmosquitto >= 1.6.0\"" "$LINENO" 5
 elif test $pkg_failed = untried; then
         { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: no" >&5
 printf "%s\n" "no" >&6; }
-        as_fn_error $? "\"required libmosquitto >= 1.4\"" "$LINENO" 5
+        as_fn_error $? "\"required libmosquitto >= 1.6.0\"" "$LINENO" 5
 else
         MOSQUITTO_CFLAGS=$pkg_cv_MOSQUITTO_CFLAGS
         MOSQUITTO_LIBS=$pkg_cv_MOSQUITTO_LIBS
@@ -6293,9 +6372,6 @@ else
 printf "%s\n" "yes" >&6; }
         dummy=yes
 fi
-
-
-
 
 # Check for headers and thread library
        for ac_header in pthread.h

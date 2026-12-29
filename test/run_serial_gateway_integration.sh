@@ -141,20 +141,28 @@ if ! [[ "$PORT" =~ ^[0-9]+$ ]] || ((PORT < 1 || PORT > 65535)); then
     fail "Invalid broker port '$PORT'"
 fi
 
-BINARY="$ROOT_DIR/src/openmmg"
-NEEDS_BUILD=0
-if [[ ! -x "$BINARY" ]]; then
-    NEEDS_BUILD=1
-elif [[ -n "$(find "$ROOT_DIR/src" -maxdepth 1 -type f \
-    \( -name '*.c' -o -name '*.h' \) -newer "$BINARY" -print -quit)" ]]; then
-    NEEDS_BUILD=1
-fi
-if ((NEEDS_BUILD)); then
-    echo "[INFO] Building src/openmmg"
-    if ! make -C "$ROOT_DIR/src" >"$BUILD_LOG" 2>&1; then
-        echo "----- build log -----" >&2
-        cat "$BUILD_LOG" >&2
-        fail "Failed to build src/openmmg"
+if [[ -n "${OPENMMG_BIN:-}" ]]; then
+    BINARY="$OPENMMG_BIN"
+    if [[ ! -x "$BINARY" ]]; then
+        fail "Configured openmmg binary is missing: $BINARY"
+    fi
+else
+    BINARY="$ROOT_DIR/src/openmmg"
+    NEEDS_BUILD=0
+    if [[ ! -x "$BINARY" ]]; then
+        NEEDS_BUILD=1
+    elif [[ -n "$(find "$ROOT_DIR/src" -maxdepth 1 -type f \
+        \( -name '*.c' -o -name '*.h' \) -newer "$BINARY" -print -quit)" ]]
+    then
+        NEEDS_BUILD=1
+    fi
+    if ((NEEDS_BUILD)); then
+        echo "[INFO] Building src/openmmg"
+        if ! make -C "$ROOT_DIR/src" >"$BUILD_LOG" 2>&1; then
+            echo "----- build log -----" >&2
+            cat "$BUILD_LOG" >&2
+            fail "Failed to build src/openmmg"
+        fi
     fi
 fi
 
@@ -283,204 +291,6 @@ if ! "$GCC_BIN" -o "$TMPDIR/rtu_slave_sim" "$ROOT_DIR/test/rtu_slave_sim.c" \
     cat "$SLAVE_BUILD_LOG" >&2
     fail "Failed to build RTU slave simulator"
 fi
-
-echo "[INFO] Building timed transport lock test"
-cat > "$TMPDIR/transport_lock_test.c" <<'EOF'
-#ifdef HAVE_CONFIG_H
-#include "config.h"
-#endif
-
-#include <pthread.h>
-#include <stdarg.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <string.h>
-#include <time.h>
-
-#include "automation.h"
-#include "log.h"
-#include "mqtt_client.h"
-#include "request.h"
-
-FILE *logfile = NULL;
-
-void
-flog(FILE *stream, const char *format, ...) {
-    (void)stream;
-    (void)format;
-}
-
-void
-mqtt_reply_state(struct mosquitto *mosq,
-                 const char *topic,
-                 unsigned long long int cookie,
-                 const char *state,
-                 int qos,
-                 bool retain) {
-    (void)mosq;
-    (void)topic;
-    (void)cookie;
-    (void)state;
-    (void)qos;
-    (void)retain;
-}
-
-void
-mqtt_reply_error(struct mosquitto *mosq,
-                 const char *topic,
-                 unsigned long long int cookie,
-                 int error,
-                 const char *str_msg,
-                 int qos,
-                 bool retain) {
-    (void)mosq;
-    (void)topic;
-    (void)cookie;
-    (void)error;
-    (void)str_msg;
-    (void)qos;
-    (void)retain;
-}
-
-void
-automation_queue_modbus_result(const request_t *request,
-                               int succeeded,
-                               const char *reason) {
-    (void)request;
-    (void)succeeded;
-    (void)reason;
-}
-
-struct lock_holder {
-    request_t request;
-    pthread_t thread;
-    pthread_mutex_t mutex;
-    pthread_cond_t cond;
-    int locked;
-    unsigned int hold_ms;
-};
-
-static void *
-holder_thread(void *arg) {
-    struct lock_holder *holder = arg;
-    request_transport_lock(&holder->request);
-    pthread_mutex_lock(&holder->mutex);
-    holder->locked = 1;
-    pthread_cond_signal(&holder->cond);
-    pthread_mutex_unlock(&holder->mutex);
-
-    struct timespec pause = {holder->hold_ms / 1000,
-                             (long)(holder->hold_ms % 1000) * 1000000L};
-    nanosleep(&pause, NULL);
-    request_transport_unlock(&holder->request);
-    return NULL;
-}
-
-static int
-start_holder(struct lock_holder *holder,
-             const request_t *request,
-             unsigned int hold_ms) {
-    memset(holder, 0, sizeof(*holder));
-    holder->request = *request;
-    holder->hold_ms = hold_ms;
-    pthread_mutex_init(&holder->mutex, NULL);
-    pthread_cond_init(&holder->cond, NULL);
-    if (pthread_create(&holder->thread, NULL, holder_thread, holder) != 0) {
-        return -1;
-    }
-    pthread_mutex_lock(&holder->mutex);
-    while (!holder->locked) {
-        pthread_cond_wait(&holder->cond, &holder->mutex);
-    }
-    pthread_mutex_unlock(&holder->mutex);
-    return 0;
-}
-
-static void
-finish_holder(struct lock_holder *holder) {
-    pthread_join(holder->thread, NULL);
-    pthread_cond_destroy(&holder->cond);
-    pthread_mutex_destroy(&holder->mutex);
-}
-
-static long long
-monotonic_ms(void) {
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (long long)now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
-}
-
-int
-main(void) {
-    int failures = 0;
-    request_t rtu;
-    request_t tcp;
-    memset(&rtu, 0, sizeof(rtu));
-    memset(&tcp, 0, sizeof(tcp));
-    rtu.format = 1;
-    strncpy(rtu.serial_device, "/dev/ttyUSB0", sizeof(rtu.serial_device) - 1);
-
-    if (request_transport_lock_until(NULL, 0) != 0 ||
-        request_transport_lock_until(&tcp, 0) != 0) {
-        fprintf(stderr, "non-RTU lock should succeed without lock\n");
-        failures++;
-    }
-
-    struct lock_holder holder;
-    if (start_holder(&holder, &rtu, 80) != 0) {
-        fprintf(stderr, "failed to start lock holder\n");
-        return 1;
-    }
-    if (request_transport_lock_until(&rtu, 0) != -1) {
-        fprintf(stderr, "zero-timeout lock should fail while held\n");
-        failures++;
-    }
-    if (request_transport_lock_until(&rtu, 25) != -1) {
-        fprintf(stderr, "timed lock should time out while held\n");
-        failures++;
-    }
-    finish_holder(&holder);
-
-    if (start_holder(&holder, &rtu, 60) != 0) {
-        fprintf(stderr, "failed to start lock holder\n");
-        return 1;
-    }
-    long long start = monotonic_ms();
-    int lock_result = request_transport_lock_until(&rtu, 500);
-    long long elapsed = monotonic_ms() - start;
-    if (lock_result != 0 || elapsed < 20 || elapsed > 500) {
-        fprintf(stderr,
-                "timed lock should succeed after wait (rc=%d, elapsed=%lldms)\n",
-                lock_result,
-                elapsed);
-        failures++;
-    }
-    if (lock_result == 0) {
-        request_transport_unlock(&rtu);
-    }
-    finish_holder(&holder);
-
-    if (request_transport_lock_until(&rtu, 0) != 0) {
-        fprintf(stderr, "released lock should be acquirable\n");
-        failures++;
-    } else {
-        request_transport_unlock(&rtu);
-    }
-    return failures == 0 ? 0 : 1;
-}
-EOF
-if ! "$GCC_BIN" -DHAVE_CONFIG_H -I"$ROOT_DIR" -I"$ROOT_DIR/src" \
-    -o "$TMPDIR/transport_lock_test" "$TMPDIR/transport_lock_test.c" \
-    "$ROOT_DIR/src/request.c" -lmodbus -lpthread \
-    >"$SLAVE_BUILD_LOG" 2>&1; then
-    echo "----- transport lock test build log -----" >&2
-    cat "$SLAVE_BUILD_LOG" >&2
-    fail "Failed to build transport lock test"
-fi
-if ! "$TMPDIR/transport_lock_test"; then
-    fail "Timed transport lock test failed"
-fi
-echo "[INFO] Timed transport lock test passed"
 
 echo "[INFO] Building cross-process serial device lock holder"
 cat > "$TMPDIR/device_lock_holder.c" <<'EOF'

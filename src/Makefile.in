@@ -221,10 +221,8 @@ LUA_LIBS = @LUA_LIBS@
 MAKEINFO = @MAKEINFO@
 MKDIR_P = @MKDIR_P@
 MODBUS_CFLAGS = @MODBUS_CFLAGS@
-MODBUS_LDFLAGS = @MODBUS_LDFLAGS@
 MODBUS_LIBS = @MODBUS_LIBS@
 MOSQUITTO_CFLAGS = @MOSQUITTO_CFLAGS@
-MOSQUITTO_LDFLAGS = @MOSQUITTO_LDFLAGS@
 MOSQUITTO_LIBS = @MOSQUITTO_LIBS@
 OBJEXT = @OBJEXT@
 PACKAGE = @PACKAGE@
@@ -291,13 +289,11 @@ top_srcdir = @top_srcdir@
 AM_CPPFLAGS = -I$(srcdir) -I$(top_builddir)
 openmmg_SOURCES = config_parser.c filters.c iprange.c main.c request.c \
 	log.c mqtt_client.c $(am__append_1) $(am__append_2)
-noinst_HEADERS = config_parser.h filters.h iprange.h log.h mqtt_client.h request.h automation.h
+noinst_HEADERS = canonical_uint.h config_parser.h filters.h iprange.h log.h mqtt_client.h request.h automation.h
 
 # mosquitto, modbus, Lua, and pthread
 openmmg_CFLAGS = @MOSQUITTO_CFLAGS@ @MODBUS_CFLAGS@ @LUA_CFLAGS@
-openmmg_LDADD = @MOSQUITTO_LIBS@ @MOSQUITTO_LDFLAGS@ @MODBUS_LIBS@ @MODBUS_LDFLAGS@ @LUA_LIBS@ @PTHREAD_LIBS@
-AM_LDFLAGS = -s
-AM_CFLAGS = $(CFLAGS)
+openmmg_LDADD = @MOSQUITTO_LIBS@ @MODBUS_LIBS@ @LUA_LIBS@ @PTHREAD_LIBS@
 all: all-am
 
 .SUFFIXES:

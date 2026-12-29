@@ -62,11 +62,13 @@ The gateway ignores `SIGPIPE`. In daemon mode, `SIGHUP` reopens the configured
 daemon log file (`/var/log/openmmg.log`) without stopping the gateway or
 reconnecting MQTT; foreground mode logs to standard error and has no managed
 log file, so `SIGHUP` log reopening is a no-op there. On `SIGINT` or `SIGTERM`, it
-stops accepting new requests, drains active Modbus requests, and runs shutdown
-callbacks; if active requests do not complete within the ~10-second grace
-period, it force-exits. Startup waits for an unavailable broker and reconnect
-backoff are interruptible, so `SIGINT`/`SIGTERM` remain responsive while the
-broker is down.
+stops accepting new requests, cancels workers waiting for transport or serial
+device locks, drains active Modbus requests, and runs shutdown callbacks; if
+active requests do not complete within the ~10-second grace period, it
+force-exits. Pending automation events are processed in bounded batches and
+stop when shutdown begins. Broker connect attempts retry after `EINTR`
+(including `SIGHUP`/`SIGTERM`), the daemon parent is notified before a
+blocking broker connect begins, and reconnect backoff is interruptible.
 
 Useful development checks:
 
@@ -91,13 +93,22 @@ The integration test requires a build configured with `--enable-lua` and the
 ports, starts a local Mosquitto broker, and exercises RTU filtering, concurrent
 requests, and Lua automation.
 
+When running as root, the configuration file must be a regular file owned by
+root in a root-owned directory without group/world write access, and the
+regular-file ownership/mode requirement also applies to configured script and
+TLS file paths. Relative script/TLS paths are resolved against the directory
+of the opened configuration descriptor rather than a later pathname lookup;
+absolute script/TLS paths are canonicalized as well.
+
 `configure` probes for supported compiler and linker hardening options and
 adds each only when it builds and links successfully: `-fstack-protector-strong`,
 `-D_FORTIFY_SOURCE=2` (skipped when `_FORTIFY_SOURCE` is already defined or the
-compiler rejects it, for example at `-O0`), `-Wl,-z,relro,-z,now`, and
-`-fPIE -pie`. Unsupported options are skipped silently after the configure
+compiler rejects it, for example at `-O0`), `-Wformat
+-Werror=format-security`, `-fstack-clash-protection`, `-Wl,-z,relro,-z,now`,
+and `-fPIE -pie`. Unsupported options are skipped silently after the configure
 check, and user-supplied `CFLAGS`/`LDFLAGS` such as sanitizer flags are
-preserved.
+preserved. Local Autotools builds do not strip symbols; packaging systems such
+as OpenWrt may still strip installed binaries.
 
 ## MQTT request format
 
@@ -145,10 +156,13 @@ in that entry replaces the one in the message.
 ```
 
 Supported functions are 1, 2, 3, 4, 5, 6, 15, and 16. Read requests allow up
-to 125 values; functions 15 and 16 allow up to 123. The parser rejects extra
-fields, malformed numbers, out-of-range values, binary payloads, and request
-payloads larger than 2 KiB. Retained requests are rejected so reconnecting the
-gateway cannot replay an old Modbus operation.
+to 125 values; functions 15 and 16 allow up to 123. Numeric request fields
+(including cookie, timeout, slave ID, function, address, count, and write
+values) must use canonical decimal notation with no signs or leading zeros
+except `0` itself. The parser rejects extra fields, malformed numbers,
+out-of-range values, binary payloads, and request payloads larger than 2 KiB.
+Retained requests are rejected so reconnecting the gateway cannot replay an old
+Modbus operation.
 
 ### Replies
 
@@ -167,7 +181,13 @@ payload, retained request, or missing payload), the error reply uses cookie
 reconnecting client cannot receive a stale failure; final `OK` replies follow
 the configured `retain` setting. Failed MQTT publish attempts are logged with
 the libmosquitto error reason; with MQTT v5, publish completion reason codes are
-logged as well.
+logged as well. Completed Modbus results are queued while the broker connection
+or request subscription is unavailable and published once it is usable again;
+retryable publish failures leave the result queued without re-running response
+automation hooks. Rejected-request error replies, rejection automation events,
+validation/publish diagnostic logs, blocked-request log lines, and Lua
+script-error logs are rate limited to bound reply, callback, and log
+amplification from floods of invalid messages.
 
 A write request with the `VERIFY` flag (`0x40`) reads the written registers or
 coils back after the write succeeds and compares them with the requested values.
@@ -251,29 +271,41 @@ Operational hardening:
 - Set the broker's `max_packet_size` to a small value appropriate for your
   requests (for example 4096 bytes; the gateway rejects request payloads above
   2 KiB) so oversized messages are rejected before delivery.
-- Single-instance locking is applied in both foreground and daemon mode using
-  a stable lock file keyed by the canonical configuration path (under
-  `/run/openmmg` for root and `/tmp/openmmg-locks-<uid>` for other users);
-  a second process using the same config fails even if the config is replaced
-  atomically or reached through a symlink. The config is parsed from the same
-  descriptor that is locked. Regular files supplied through `/dev/stdin` or
-  `/dev/fd/N` are still locked; only genuine non-regular pipe sources skip the
-  lock with a warning. Serial transactions additionally take an OS advisory
-  lock tied to the actually opened serial device inode, covering alias paths
-  and multiple processes.
+- Single-instance locking is applied in both foreground and daemon mode by
+  taking an exclusive `flock()` on the opened configuration file inode itself
+  (cross-UID and immune to lock-path squatting or unlinking), plus a shared
+  path lock file under the root-owned sticky directory `/run/openmmg`
+  (`config-<hash>.lock`). Unprivileged callers rely on the config inode lock
+  if `/run/openmmg` is unavailable; root fails closed if its lock namespace
+  cannot be opened. A second process using the same config fails even if the
+  config is replaced atomically or reached through a symlink. The config is
+  parsed from a duplicate of the locked descriptor; deleted `/proc/self/fd`
+  alias paths are normalized before hashing. Regular files supplied through
+  `/dev/stdin` or `/dev/fd/N` are still locked; only genuine non-regular pipe
+  sources skip the lock with a warning. Serial transactions additionally take
+  an OS advisory lock tied to the actually opened serial device inode,
+  covering alias paths and multiple processes. In-process RTU transport locks
+  are tracked per canonical device path rather than in a fixed hash-stripe
+  table, so unrelated devices never block each other.
 - Log rotation is not automatic, but an external rotation tool (for example
   `logrotate`) can rotate the daemon log file and send `SIGHUP` to reopen the
   configured log path; reopening applies the same `O_NOFOLLOW`, owner,
   link-count, and regular-file checks, and if reopening fails the daemon keeps
   the previous stream and logs the failure. The daemon log descriptor is
-  handed to the runtime user with `fchown`, not by pathname. This applies only
+  handed to the runtime user with `fchown`, not by pathname; startup validates
+  the resolved parent directory and rejects unsafe parents, and root-owned
+  startup rejects non-root-owned log files in sticky or world-writable parent
+  directories. The daemon PID file is likewise opened relative to a verified
+  parent directory. This applies only
   to the daemon's configured log file; foreground logging goes to standard
   error, so `SIGHUP` reopening is a no-op. Keep log permissions restrictive,
   and ensure the runtime user owns the rotated log file or can create a new
   file in the log directory if it must reopen after rotation.
 - Request text is sanitized before logging (blocked-request payloads are
   truncated and non-printable characters replaced). Error replies never include
-  the actual read-back value and are never retained.
+  the actual read-back value and are never retained. Rejected-request error
+  replies, rejection automation events, and blocked-request log lines are rate
+  limited per second.
 
 RTU traffic to the same serial device is serialized in-process and across
 processes via an OS advisory lock on the device. Different devices may run in
@@ -282,7 +314,9 @@ transactions; a new request receives a capacity error when the limit is
 reached. Incoming request timeouts are bounded by `max_request_timeout`
 (default 60, configurable 1–999 seconds) and rejected above it; requests that
 cannot acquire the serial transport within their timeout fail with
-`transport busy`.
+`transport busy`. A request's timeout is a total deadline covering transport
+and device lock waits, TCP/RTU connect, the Modbus transaction, and any
+`VERIFY` read-back.
 
 Treat the configuration file as sensitive when it contains MQTT passwords or
 client keys. Do not put live credentials in the example configuration. Local
@@ -310,7 +344,8 @@ list-formatting whitespace is allowed only immediately after a comma (for
 example `'502, 5020-5025'` or `'1-100,    50-200'`); whitespace at the start or
 end of the list, before a comma, or around the `-` range separator is rejected.
 Values must use matching single or double quotes; `#` starts a comment only
-outside a quoted value. Configuration files are limited to 256 `config rule`
+outside a quoted value. Invalid UTF-8 and C0/C1 control code points other
+than tab are rejected in option values. Configuration files are limited to 256 `config rule`
 sections and 64 `config serial_gateway` sections; `max_inflight_requests` is
 limited to `1`–`256` and `max_request_timeout` to `1`–`999`. Request and
 response topics must not overlap, because the gateway must never consume its
@@ -381,7 +416,9 @@ subscription (including a SUBACK rejection), the gateway logs the failure,
 disconnects, and retries after `reconnect_delay`; `on_mqtt_connected` is emitted
 only after the broker accepts the subscription.
 
-`config serial_gateway` requires `id` and `device`; it also accepts `baudrate`
+`config serial_gateway` requires `id` and `device` (an absolute path; relative
+device paths are rejected so daemon mode's `chdir("/")` cannot change the
+target); it also accepts `baudrate`
 (`300`–`4000000`), `parity` (exactly `none`, `even`, or `odd`), `data_bits`
 (`5`–`8`), `stop_bits` (`1` or `2`), and an optional fixed `slave_id`. Parity
 values are lowercase full words; uppercase variants and single-letter aliases
@@ -408,11 +445,16 @@ valid rule endpoint.
 TCP hostname rules are DNS-pinned during configuration validation. Each unique
 hostname is resolved once at startup with `getaddrinfo` and the result is
 copied to every port/register slice of the rule; startup fails if resolution
-fails or returns no supported numeric address. Scoped or link-local IPv6
-addresses cannot be represented safely as pinned targets and are rejected.
-Up to four unique numeric addresses are stored, with IPv4 and IPv6 both
-retained when available (the pinned order alternates IPv4 first, then IPv6, in
-resolver order) and IPv4 strings canonicalized. A request must still name the
+fails, returns no supported numeric address, or returns any unspecified,
+link-local, multicast, broadcast, or scoped IPv6 address (the whole hostname
+is rejected fail-closed). Loopback addresses are accepted only for `localhost`
+names; startup DNS answers for hostname rules should still be considered part
+of the trusted configuration. IPv6 translation prefixes (`64:ff9b::/96`,
+`64:ff9b:1::/48`, `2002::/16`, `2001::/32`, and `::/96`) are also rejected
+during hostname pinning. Up to four unique
+numeric addresses are stored, with IPv4 and IPv6 both retained when available
+(the pinned order alternates IPv4 first, then IPv6, in resolver order) and both
+IPv4 and IPv6 strings canonicalized via `inet_ntop`. A request must still name the
 configured hostname (case-insensitively), but the Modbus TCP connection uses
 the first pinned numeric address and never re-resolves the hostname per
 request, preventing DNS rebinding. Additional pinned addresses are stored but
@@ -484,9 +526,9 @@ example. The target argument is the bounded target descriptor provided in
 request events (the 64 most recent target descriptors are kept).
 
 Request and event tables include `cookie_text` as the exact decimal cookie
-string (useful because Lua 5.1/5.2 may lose precision on 64-bit numeric
-cookies), `flags` for the wire flags, and for TCP requests the `ip`, `port`,
-and `ip_type` fields. Rejected-request events do not include `target`.
+string (numeric cookies may lose precision on any Lua version once outside the
+Lua integer range), `flags` for the wire flags, and for TCP requests the `ip`,
+`port`, and `ip_type` fields. Rejected-request events do not include `target`.
 
 `gateway.write_registers_to(...)` has been removed; migrate it to
 `gateway.submit_write_to(target, address, values)`. The legacy
@@ -518,17 +560,29 @@ not available. Bytecode scripts are rejected (maximum script size 1 MiB);
 automation scripts must be plain Lua source. `print`, `warn`, and
 `collectgarbage` are disabled, as are the pattern functions `string.find`,
 `string.match`, `string.gmatch`, `string.gsub`, and Lua 5.1 `string.gfind`,
-`string.pack`/`packsize`/`unpack`, and `table.move`. `string.rep` and
-`table.concat/insert/remove/sort` are bounded wrappers that reject
-metatable-backed tables, oversized lengths/ranges, and outputs beyond the
-memory limit. Each top-level script load or callback invocation has a
+`string.pack`/`packsize`/`unpack`, `table.move`/`foreach`/`foreachi`/
+`maxn`/`getn`/`setn`/`pack`/`unpack`, and global `unpack` are disabled.
+`string.rep` and `table.concat/insert/remove/sort` are bounded wrappers that
+reject metatable-backed tables, oversized lengths/ranges, and outputs beyond
+the memory limit. `table.sort` accepts only homogeneous string or number
+elements (and an optional Lua comparator), rejects C functions (including
+LuaJIT fast functions) and element metamethods, sorts an internal snapshot so
+callbacks cannot mutate data after validation, and charges a proportional
+comparison budget based on table size and longest string before invoking the
+native sort. `string.rep`, `string.byte`/`char`/common transforms/format,
+`tonumber`, `tostring` (primitives only), and table insert/remove/concat
+shift/copy operations also charge proportional instruction/cost budgets, the
+Lua allocator enforces a per-callback allocation budget, and queued automation
+events are dispatched in bounded batches sharing one deadline with a shutdown
+check. Each top-level script load or callback invocation has a
 100,000-instruction budget checked in 1,000-instruction steps and a 5-second
 wall-clock callback budget enforced from the instruction hook and after
 execution; before-hook and after-hook chains each share one 5-second deadline,
 32-line/8 KiB log quota, and 16-submission quota across the hooks in that
 chain. All Lua `gateway.log` writes also share a 256-line/64 KiB per-second
 global rate limit. The Lua state has a 1 MiB allocator limit. Exceeding a limit
-aborts that callback/chain and logs the error. `on_timer` fires at most once per
+aborts that callback/chain and logs the error; an after-hook rejection or
+budget error stops the remaining hooks in that chain. `on_timer` fires at most once per
 second after the previous timer callback finishes. `gateway.log` is sanitized
 and truncated; `submit_write_to` cannot be called from `on_internal_write` and
 reserves internal completion queue capacity before starting a worker. Target
@@ -550,11 +604,12 @@ protocols stricter:
   configuration files are limited to 256 `config rule` sections and 64
   `config serial_gateway` sections.
 - TCP rules require an explicit `port`.
-- Rule hostnames must be real hostnames and are resolved/pinned once per
-  unique hostname during startup validation; startup fails if a hostname
-  cannot be resolved or resolves only to scoped/link-local IPv6 addresses.
-  Restart or reload after DNS changes, and use `/32` or CIDR for numeric
-  addresses and static devices.
+- Rule hostnames must be real hostnames (legacy numeric IPv4 spellings such
+  as hexadecimal or shorthand forms are rejected portably) and are
+  resolved/pinned once per unique hostname during startup validation; startup
+  fails if a hostname cannot be resolved or returns any scoped/link-local IPv6
+  address. Restart or reload after DNS changes, and use `/32` or CIDR for
+  numeric addresses and static devices.
 - `tls_version` accepts `tlsv1.2` (default) and `tlsv1.3`; legacy TLS versions
   remain rejected.
 - IPv4-mapped IPv6 CIDRs require prefix `/96` or longer; use IPv4 CIDR syntax
@@ -569,7 +624,13 @@ protocols stricter:
   `submit_write_to` and handle asynchronous results via `on_internal_write`.
 - Lua pattern functions (`string.find/match/gmatch/gsub/gfind`),
   `string.pack/packsize/unpack`, `collectgarbage`, `print`, `warn`,
-  `table.move`, and bytecode scripts are disabled.
+  `table.move`/`foreach`/`foreachi`/`maxn`/`getn`/`setn`/`pack`/`unpack`,
+  global `unpack`, C-function (including LuaJIT fast-function) `table.sort`
+  comparators and element `__lt` metamethods, and bytecode scripts are
+  disabled.
+- `config serial_gateway` `device` paths must be absolute.
+- Numeric request fields must use canonical decimal notation (no leading zeros
+  except `0`), matching the configuration parser.
 - Error replies are never retained, and `VERIFY` mismatch errors omit the
   actual read-back value.
 - Unit test suite now includes a separate `request_tests` binary.

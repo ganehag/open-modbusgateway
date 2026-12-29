@@ -17,32 +17,39 @@ AC_ARG_ENABLE([lua], [AS_HELP_STRING([--enable-lua],
                  [build Lua automation support])],
                  [enable_lua=$enableval], [enable_lua=no])
 
+# Check for programs
+AC_PROG_CC
+
 if test "x$enable_debug" = "xyes"; then
   CFLAGS="$CFLAGS -g -DDEBUG"
 fi
 
-# Check for programs
-AC_PROG_CC
-
 # Enable only compiler/linker hardening flags that this toolchain supports.
 # User-provided flags and toolchain defaults are preserved; these probes are
 # skipped when the corresponding option is already present or unsupported.
-hardening_save_CFLAGS=$CFLAGS
+AC_DEFUN([OPENMMG_CHECK_COMPILE_FLAGS],
+[
+  case " $CFLAGS " in
+    *" $2 "*)
+      AC_MSG_CHECKING([whether C compiler accepts $3])
+      AC_MSG_RESULT([already enabled])
+      ;;
+    *)
+      openmmg_hardening_save_CFLAGS=$CFLAGS
+      CFLAGS="$openmmg_hardening_save_CFLAGS $1"
+      AC_MSG_CHECKING([whether C compiler accepts $3])
+      AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[]], [[]])],
+        [AC_MSG_RESULT([yes])],
+        [AC_MSG_RESULT([no])
+         CFLAGS=$openmmg_hardening_save_CFLAGS])
+      ;;
+  esac
+])
 
-case " $CFLAGS " in
-  *" -fstack-protector-strong "*)
-    AC_MSG_CHECKING([whether C compiler accepts -fstack-protector-strong])
-    AC_MSG_RESULT([already enabled])
-    ;;
-  *)
-    CFLAGS="$hardening_save_CFLAGS -fstack-protector-strong"
-    AC_MSG_CHECKING([whether C compiler accepts -fstack-protector-strong])
-    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[]], [[]])],
-      [AC_MSG_RESULT([yes])],
-      [AC_MSG_RESULT([no])
-       CFLAGS=$hardening_save_CFLAGS])
-    ;;
-esac
+OPENMMG_CHECK_COMPILE_FLAGS(
+  [-fstack-protector-strong],
+  [-fstack-protector-strong],
+  [-fstack-protector-strong])
 
 fortify_already_defined=no
 AC_COMPILE_IFELSE(
@@ -72,6 +79,16 @@ else
   AC_MSG_CHECKING([whether C compiler accepts -D_FORTIFY_SOURCE=2])
   AC_MSG_RESULT([skipped, already defined])
 fi
+
+OPENMMG_CHECK_COMPILE_FLAGS(
+  [-Wformat -Werror=format-security],
+  [-Werror=format-security],
+  [format-security warnings])
+
+OPENMMG_CHECK_COMPILE_FLAGS(
+  [-fstack-clash-protection],
+  [-fstack-clash-protection],
+  [-fstack-clash-protection])
 
 AC_MSG_CHECKING([whether linker accepts -Wl,-z,relro,-z,now])
 hardening_relro_save_LDFLAGS=$LDFLAGS
@@ -126,10 +143,9 @@ AC_SUBST([LUA_LIBS])
 # libmodbus
 PKG_CHECK_MODULES([MODBUS], [libmodbus >= 3.1.4], dummy=yes,
   AC_MSG_ERROR("required libmodbus >= 3.1.4"))
-AC_SUBST(MODBUS_CFLAGS)
-AC_SUBST(MODBUS_LIBS)
-AC_SUBST(MODBUS_LDFLAGS)
 
+modbus_save_CPPFLAGS=$CPPFLAGS
+CPPFLAGS="$CPPFLAGS $MODBUS_CFLAGS"
 AC_MSG_CHECKING([whether libmodbus RTU uses a flow-control argument])
 AC_COMPILE_IFELSE(
   [AC_LANG_PROGRAM([[#include <modbus/modbus.h>]],
@@ -161,13 +177,11 @@ AC_COMPILE_IFELSE(
    AC_MSG_RESULT([yes])],
   [AC_MSG_RESULT([no])])
 CFLAGS=$modbus_save_CFLAGS
+CPPFLAGS=$modbus_save_CPPFLAGS
 
 # libmosquitto
-PKG_CHECK_MODULES([MOSQUITTO], [libmosquitto >= 1.4], dummy=yes,
-  AC_MSG_ERROR("required libmosquitto >= 1.4"))
-AC_SUBST([MOSQUITTO_CFLAGS])
-AC_SUBST([MOSQUITTO_LIBS])
-AC_SUBST([MOSQUITTO_LDFLAGS])
+PKG_CHECK_MODULES([MOSQUITTO], [libmosquitto >= 1.6.0], dummy=yes,
+  AC_MSG_ERROR("required libmosquitto >= 1.6.0"))
 
 # Check for headers and thread library
 AC_CHECK_HEADERS([pthread.h], dummy=yes,

@@ -24,14 +24,16 @@ else
 openmmg_tests_SOURCES += $(top_srcdir)/src/automation_stub.c test_automation_stub.c
 endif
 
-openmmg_tests_CFLAGS = $(CUNIT_CFLAGS) $(LUA_CFLAGS) $(MODBUS_CFLAGS) $(MOSQUITTO_CFLAGS)
-openmmg_tests_LDADD = $(CUNIT_LIBS) $(LUA_LIBS) $(MODBUS_LIBS) @PTHREAD_LIBS@
+AM_CFLAGS = $(CUNIT_CFLAGS) $(MODBUS_CFLAGS) $(MOSQUITTO_CFLAGS)
+TEST_LIBS = $(CUNIT_LIBS) $(MODBUS_LIBS) @PTHREAD_LIBS@
+
+openmmg_tests_CFLAGS = $(AM_CFLAGS) $(LUA_CFLAGS)
+openmmg_tests_LDADD = $(TEST_LIBS) $(LUA_LIBS)
 
 # Exercise the real src/request.c implementation in its own binary so its
 # stubs cannot collide with the mocked request functions in openmmg_tests.
 request_tests_SOURCES = test_request.c $(top_srcdir)/src/request.c
-request_tests_CFLAGS = $(CUNIT_CFLAGS) $(MODBUS_CFLAGS) $(MOSQUITTO_CFLAGS)
-request_tests_LDADD = $(CUNIT_LIBS) $(MODBUS_LIBS) @PTHREAD_LIBS@
+request_tests_LDADD = $(TEST_LIBS)
 
 LUAC = luac
 LUAJIT = luajit
@@ -41,6 +43,7 @@ LUAJIT = luajit
 run: check
 
 integration-check: $(top_builddir)/src/openmmg
+	OPENMMG_BIN="$(abs_top_builddir)/src/openmmg" \
 	$(top_srcdir)/test/run_serial_gateway_integration.sh
 
 lua-example-check:

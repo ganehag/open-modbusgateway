@@ -28,16 +28,23 @@ download_dir="$repository_root/teltonika/downloads"
 archive_path="$download_dir/$SDK_ARCHIVE"
 mkdir -p "$download_dir"
 
+verify_archive() {
+    echo "$SDK_MD5  $1" | md5sum --check --status
+    echo "$SDK_SHA256  $1" | sha256sum --check --status
+}
+
 if [ ! -f "$archive_path" ]; then
     temporary_archive="$archive_path.part"
     trap 'rm -f "$temporary_archive"' EXIT
     curl --fail --location --retry 3 --output "$temporary_archive" "$SDK_URL"
+    # Never place an unverified download at the final path where later runs
+    # would treat it as a cached archive.
+    verify_archive "$temporary_archive"
     mv "$temporary_archive" "$archive_path"
     trap - EXIT
+else
+    verify_archive "$archive_path"
 fi
-
-echo "$SDK_MD5  $archive_path" | md5sum --check --status
-echo "$SDK_SHA256  $archive_path" | sha256sum --check --status
 
 docker build \
     --target "$profile" \

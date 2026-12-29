@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "canonical_uint.h"
 #include "filters.h"
 
 #define MAX_LINE_LEN 512
@@ -44,8 +45,27 @@
 // during config validation.
 #define CONFIG_PARSER_ERROR_HOSTNAME_RESOLUTION -20
 
+// Config semantic validation error codes. These intentionally keep their
+// historical numeric values even where they overlap parser error numbers.
+#define CONFIG_VALIDATE_ERROR_HOST -3
+#define CONFIG_VALIDATE_ERROR_PORT -4
+#define CONFIG_VALIDATE_ERROR_CLIENT_ID -5
+#define CONFIG_VALIDATE_ERROR_QOS -6
+#define CONFIG_VALIDATE_ERROR_TLS_PATHS -7
+#define CONFIG_VALIDATE_ERROR_REQUEST_TOPIC -8
+#define CONFIG_VALIDATE_ERROR_RESPONSE_TOPIC -9
+#define CONFIG_VALIDATE_ERROR_CREDENTIALS -10
+#define CONFIG_VALIDATE_ERROR_TOPIC_COLLISION -11
+#define CONFIG_VALIDATE_ERROR_SERIAL_RULE_REF -12
+#define CONFIG_VALIDATE_ERROR_DUPLICATE_SERIAL_ID -13
+#define CONFIG_VALIDATE_ERROR_KEEPALIVE -14
+#define CONFIG_VALIDATE_ERROR_SERIAL_GATEWAY -15
+#define CONFIG_VALIDATE_ERROR_FILTER -16
+#define CONFIG_VALIDATE_ERROR_CLEAN_SESSION -17
+#define CONFIG_VALIDATE_ERROR_MAX_REQUEST_TIMEOUT -18
+#define CONFIG_VALIDATE_ERROR_MAX_INFLIGHT -19
+
 // error codes unique to parse_option_range()
-#define PARSE_OPTION_RANGE_OK 0
 // error because too many ranges are defined
 #define PARSE_RANGE_ERROR_MAX_RANGES -1
 // error because the range is invalid
@@ -58,18 +78,6 @@ typedef struct {
     uint32_t min;
     uint32_t max;
 } range_u32_t;
-
-typedef struct {
-    uint8_t initialized;
-    uint16_t min;
-    uint16_t max;
-} range_u16_t;
-
-typedef struct {
-    uint8_t initialized;
-    uint8_t min;
-    uint8_t max;
-} range_u8_t;
 
 typedef struct serial_gateway {
     char id[64];
@@ -143,15 +151,11 @@ typedef struct {
 char *trim_token(char *str, char trim_char, size_t len);
 char *trim_left(char *str, size_t len);
 char *trim(char *str, size_t len);
-// Canonical unsigned integer parser: decimal digits only, no signs, whitespace,
-// or leading zeros (except "0"). Sets errno to EINVAL/ERANGE on failure.
-uint32_t strto_uint32(const char *str, const char **endptr, int base);
-char *strsep_ws(char **str);
 
 // Parse the config file, and call the callback function for each config rule
 int config_parse(const char *filename, config_t *config);
 int config_parse_file(FILE *file, config_t *config);
-int parse_option_range(char *option_value, range_u32_t *list);
+int parse_option_range(const char *option_value, range_u32_t *list);
 
 int handle_filter_row(config_t *config, const rule_t *rule);
 int handle_serial_gateway_row(config_t *config, serial_gateway_t *gateway);

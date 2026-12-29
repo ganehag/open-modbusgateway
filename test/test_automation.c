@@ -18,6 +18,7 @@
 #include "../src/automation.h"
 #include "../src/filters.h"
 #include "../src/log.h"
+#include "../src/mqtt_client.h"
 #include "mqtt_test_helpers.h"
 #include "test.h"
 
@@ -98,6 +99,13 @@ count_substrings(const char *text, const char *needle) {
         cursor += strlen(needle);
     }
     return count;
+}
+
+static void
+drain_pending_rounds(unsigned int rounds) {
+    for (unsigned int round = 0; round < rounds; round++) {
+        CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    }
 }
 
 void
@@ -225,6 +233,12 @@ test_automation_table_function_safety(void) {
         "  table.sort(sorted, function(a, b) return a > b end)\n"
         "  if table.concat(sorted, ',') ~= '3,2,1' then error('sort cmp') "
         "end\n"
+        "  local c_ok = pcall(table.sort, {2, 1}, string.len)\n"
+        "  if c_ok then error('C comparator accepted') end\n"
+        "  local c_mt = {__lt = rawget}\n"
+        "  local c_objs = {setmetatable({}, c_mt), setmetatable({}, c_mt)}\n"
+        "  c_ok = pcall(table.sort, c_objs)\n"
+        "  if c_ok then error('C __lt metamethod accepted') end\n"
         "  local called = false\n"
         "  local mt = {\n"
         "    __len = function() called = true; return 1000000000 end,\n"
@@ -441,7 +455,7 @@ test_automation_result_queue_growth(void) {
         automation_queue_modbus_result(&request, 1, NULL);
     }
     CU_ASSERT_EQUAL(mqtt_test_publish_count(), 76);
-    CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    drain_pending_rounds(20);
     CU_ASSERT_EQUAL(mqtt_test_publish_count(), 1100);
     CU_ASSERT_STRING_EQUAL(mqtt_test_last_payload(), "1023 OK");
     automation_shutdown();
@@ -602,6 +616,8 @@ test_automation_sandbox_restrictions(void) {
         "  if print ~= nil or warn ~= nil then\n"
         "    error('direct output global exposed')\n"
         "  end\n"
+        "  if pcall(tostring, {}) then error('tostring on table accepted') "
+        "end\n"
         "  if string.dump ~= nil then error('string.dump exposed') end\n"
         "  if string.find ~= nil or string.match ~= nil or\n"
         "     string.gmatch ~= nil or string.gsub ~= nil or\n"
@@ -612,7 +628,13 @@ test_automation_sandbox_restrictions(void) {
         "     string.unpack ~= nil then\n"
         "    error('string binary packing exposed')\n"
         "  end\n"
-        "  if table.move ~= nil then error('table.move exposed') end\n"
+        "  if table.move ~= nil or table.foreach ~= nil or\n"
+        "     table.foreachi ~= nil or table.maxn ~= nil or\n"
+        "     table.getn ~= nil or table.setn ~= nil or\n"
+        "     table.pack ~= nil or table.unpack ~= nil or\n"
+        "     unpack ~= nil then\n"
+        "    error('table bulk helper exposed')\n"
+        "  end\n"
         "  if type(string.rep) ~= 'function' or type(string.sub) ~= 'function' "
         "or\n"
         "     type(string.format) ~= 'function' or\n"
@@ -1042,7 +1064,7 @@ test_automation_internal_queue_full(void) {
         request.cookie = i;
         automation_queue_modbus_result(&request, 1, NULL);
     }
-    CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    drain_pending_rounds(20);
     CU_ASSERT_EQUAL(automation_emit_gateway_started(), 0);
     automation_shutdown();
 
@@ -1091,7 +1113,7 @@ test_automation_internal_queue_isolated(void) {
     strncpy(internal.serial_id, "ttyusb0", sizeof(internal.serial_id) - 1);
     automation_queue_modbus_result(&internal, 1, NULL);
 
-    CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    drain_pending_rounds(20);
     CU_ASSERT_EQUAL(mqtt_test_publish_count(), 1030);
     CU_ASSERT_EQUAL(automation_emit_gateway_started(), 0);
     automation_shutdown();
@@ -1600,7 +1622,7 @@ test_automation_internal_submission_backpressure(void) {
 
     CU_ASSERT_EQUAL(automation_emit_request_accepted(&request), 0);
     CU_ASSERT_EQUAL(mqtt_test_submit_count(), 0);
-    CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    drain_pending_rounds(20);
     CU_ASSERT_EQUAL(automation_emit_gateway_started(), 0);
 
     CU_ASSERT_EQUAL(automation_emit_request_accepted(&request), 0);
@@ -2084,8 +2106,7 @@ test_automation_script_size_limit_boundary(void) {
     int written = snprintf(link_path, sizeof(link_path), "%s.link", exact_path);
     CU_ASSERT_TRUE_FATAL(written > 0 && (size_t)written < sizeof(link_path));
     CU_ASSERT_EQUAL_FATAL(symlink(exact_path, link_path), 0);
-    CU_ASSERT_EQUAL(automation_init(link_path), 0);
-    CU_ASSERT_EQUAL(automation_emit_gateway_started(), 0);
+    CU_ASSERT_NOT_EQUAL(automation_init(link_path), 0);
     automation_shutdown();
     unlink(link_path);
     unlink(exact_path);
@@ -2152,6 +2173,22 @@ test_automation_submit_write_timeout_bounded(void) {
 }
 
 void
+test_automation_string_rep_instruction_budget(void) {
+    set_logfile("/dev/null");
+    char *path = write_script("function on_mqtt_connected(event)\n"
+                              "  for i = 1, 100 do\n"
+                              "    local s = string.rep('x', 200000)\n"
+                              "  end\n"
+                              "end\n");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path);
+    CU_ASSERT_EQUAL(automation_init(path), 0);
+    CU_ASSERT_NOT_EQUAL(automation_emit_mqtt_connected(), 0);
+    automation_shutdown();
+    unlink(path);
+    free(path);
+}
+
+void
 test_automation_table_concat_instruction_budget(void) {
     set_logfile("/dev/null");
     char *path = write_script(
@@ -2202,7 +2239,7 @@ test_automation_internal_log_flood_bounded(void) {
         request.cookie = i;
         automation_queue_modbus_result(&request, 1, NULL);
     }
-    CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    drain_pending_rounds(4);
     automation_shutdown();
     close_logfile();
 
@@ -2441,6 +2478,187 @@ test_automation_tcp_target_pins_resolved_ip(void) {
     automation_shutdown();
     unlink(path);
     free(path);
+}
+
+void
+test_automation_table_sort_budget(void) {
+    set_logfile("/dev/null");
+    char *path = write_script("function on_mqtt_connected(event)\n"
+                              "  local long = string.rep('a', 4096)\n"
+                              "  local values = {}\n"
+                              "  for i = 1, 4096 do values[i] = long end\n"
+                              "  table.sort(values)\n"
+                              "end\n");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path);
+    CU_ASSERT_EQUAL(automation_init(path), 0);
+    CU_ASSERT_NOT_EQUAL(automation_emit_mqtt_connected(), 0);
+    automation_shutdown();
+    unlink(path);
+    free(path);
+}
+
+void
+test_automation_sort_mutation_guard(void) {
+    set_logfile("/dev/null");
+    char *path = write_script(
+        "function on_mqtt_connected(event)\n"
+        "  local big = string.rep('a', 1000)\n"
+        "  local T = {}\n"
+        "  local first = true\n"
+        "  local mt = {__lt = function(a, b)\n"
+        "    if first then\n"
+        "      first = false\n"
+        "      for i = 1, 16 do T[i] = big end\n"
+        "    end\n"
+        "    return false\n"
+        "  end}\n"
+        "  local obj = setmetatable({}, mt)\n"
+        "  for i = 1, 16 do T[i] = obj end\n"
+        "  local ok = pcall(table.sort, T)\n"
+        "  if ok then error('metatable element sort accepted') end\n"
+        "  ok = pcall(table.sort, {1, 'x'})\n"
+        "  if ok then error('mixed-type sort accepted') end\n"
+        "end\n");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path);
+    CU_ASSERT_EQUAL(automation_init(path), 0);
+    CU_ASSERT_EQUAL(automation_emit_mqtt_connected(), 0);
+    automation_shutdown();
+    unlink(path);
+    free(path);
+}
+
+void
+test_automation_publish_retry_does_not_retransform(void) {
+    mqtt_test_silence_logs();
+    mqtt_test_reset();
+    char *path = write_script(
+        "calls = 0\n"
+        "function on_after_read_registers(response)\n"
+        "  calls = calls + 1\n"
+        "  response.values[1] = response.values[1] + 1\n"
+        "end\n"
+        "function on_gateway_started(event)\n"
+        "  if calls ~= 1 then error('after hook calls: ' .. tostring(calls)) "
+        "end\n"
+        "end\n");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path);
+    CU_ASSERT_EQUAL(automation_init(path), 0);
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.cookie = 79;
+    request.function = 3;
+    request.register_count = 1;
+    request.data[0] = 10;
+    strncpy(
+        request.response_topic, "response", sizeof(request.response_topic) - 1);
+    automation_queue_modbus_result(&request, 1, NULL);
+
+    mqtt_test_set_publish_result(MOSQ_ERR_NO_CONN);
+    CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    CU_ASSERT_EQUAL(mqtt_test_publish_count(), 1);
+
+    mqtt_client_set_connected(true);
+    mqtt_test_set_publish_result(MOSQ_ERR_SUCCESS);
+    CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    CU_ASSERT_EQUAL(mqtt_test_publish_count(), 2);
+    CU_ASSERT_STRING_EQUAL(mqtt_test_last_payload(), "79 OK 11");
+    CU_ASSERT_EQUAL(automation_emit_gateway_started(), 0);
+
+    automation_shutdown();
+    mqtt_test_reset();
+    unlink(path);
+    free(path);
+}
+
+void
+test_automation_after_hook_chain_aborts(void) {
+    set_logfile("/dev/null");
+    char *path = write_script(
+        "second_called = false\n"
+        "function on_after_request(response)\n"
+        "  if response.cookie == 1 then return false, 'stop' end\n"
+        "  while true do end\n"
+        "end\n"
+        "function on_after_read_registers(response)\n"
+        "  second_called = true\n"
+        "end\n"
+        "function on_gateway_started(event)\n"
+        "  if second_called then error('after-hook chain continued') end\n"
+        "end\n");
+    CU_ASSERT_PTR_NOT_NULL_FATAL(path);
+    CU_ASSERT_EQUAL(automation_init(path), 0);
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.function = 3;
+    request.register_count = 1;
+    request.data[0] = 7;
+    request.cookie = 1;
+    CU_ASSERT_NOT_EQUAL(automation_transform_response(&request), 0);
+
+    request.cookie = 2;
+    CU_ASSERT_NOT_EQUAL(automation_transform_response(&request), 0);
+    CU_ASSERT_EQUAL(automation_emit_gateway_started(), 0);
+
+    automation_shutdown();
+    unlink(path);
+    free(path);
+}
+
+void
+test_automation_defers_replies_when_disconnected(void) {
+    mqtt_test_silence_logs();
+    mqtt_test_reset();
+    CU_ASSERT_EQUAL(automation_init(NULL), 0);
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.cookie = 77;
+    request.function = 6;
+    strncpy(
+        request.response_topic, "response", sizeof(request.response_topic) - 1);
+    automation_queue_modbus_result(&request, 1, NULL);
+
+    mqtt_client_set_connected(false);
+    CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    CU_ASSERT_EQUAL(mqtt_test_publish_count(), 0);
+
+    mqtt_client_set_connected(true);
+    CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    CU_ASSERT_EQUAL(mqtt_test_publish_count(), 1);
+    CU_ASSERT_STRING_EQUAL(mqtt_test_last_payload(), "77 OK");
+
+    automation_shutdown();
+    mqtt_test_reset();
+}
+
+void
+test_automation_retries_failed_publish(void) {
+    mqtt_test_silence_logs();
+    mqtt_test_reset();
+    CU_ASSERT_EQUAL(automation_init(NULL), 0);
+
+    request_t request;
+    memset(&request, 0, sizeof(request));
+    request.cookie = 78;
+    request.function = 6;
+    strncpy(
+        request.response_topic, "response", sizeof(request.response_topic) - 1);
+    automation_queue_modbus_result(&request, 1, NULL);
+
+    mqtt_test_set_publish_result(MOSQ_ERR_NO_CONN);
+    CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    CU_ASSERT_EQUAL(mqtt_test_publish_count(), 1);
+
+    mqtt_client_set_connected(true);
+    mqtt_test_set_publish_result(MOSQ_ERR_SUCCESS);
+    CU_ASSERT_EQUAL(automation_dispatch_pending(), 0);
+    CU_ASSERT_EQUAL(mqtt_test_publish_count(), 2);
+    CU_ASSERT_STRING_EQUAL(mqtt_test_last_payload(), "78 OK");
+
+    automation_shutdown();
+    mqtt_test_reset();
 }
 
 void

@@ -371,6 +371,60 @@ test_mqtt_rejects_malformed_numeric_fields(void) {
     CU_ASSERT_PTR_NULL(mqtt_test_captured_request());
     CU_ASSERT_PTR_NOT_NULL(
         strstr(mqtt_test_last_payload(), "906 ERROR: INVALID REQUEST"));
+
+    const char *leading_zero_fields[] = {
+        "01 905 ttyusb0 5 7 3 1 1",
+        "1 0905 ttyusb0 5 7 3 1 1",
+        "1 905 ttyusb0 05 7 3 1 1",
+        "1 905 ttyusb0 5 07 3 1 1",
+        "1 905 ttyusb0 5 7 03 1 1",
+        "1 905 ttyusb0 5 7 3 01 1",
+        "1 905 ttyusb0 5 7 3 1 01",
+        "1 905 ttyusb0 5 7 16 30 2 01,2",
+    };
+    for (size_t i = 0;
+         i < sizeof(leading_zero_fields) / sizeof(leading_zero_fields[0]);
+         i++) {
+        mqtt_test_reset();
+        msg = make_message(leading_zero_fields[i]);
+        mqtt_message_callback(NULL, &config, &msg);
+        CU_ASSERT_PTR_NULL(mqtt_test_captured_request());
+        CU_ASSERT_EQUAL(mqtt_test_publish_count(), 1);
+        CU_ASSERT_PTR_NOT_NULL(
+            strstr(mqtt_test_last_payload(), "ERROR: INVALID REQUEST"));
+    }
+}
+
+void
+test_mqtt_rejected_reply_rate_limited(void) {
+    silence_logs();
+    mqtt_test_reset();
+
+    config_t config;
+    serial_gateway_t gateway;
+    setup_basic_config(&config, &gateway);
+    struct mosquitto_message msg = make_message("invalid");
+
+    for (unsigned int i = 0; i < 600; i++) {
+        mqtt_message_callback(NULL, &config, &msg);
+    }
+    CU_ASSERT_TRUE(mqtt_test_publish_count() > 0);
+    CU_ASSERT_TRUE(mqtt_test_publish_count() < 600);
+
+    mqtt_test_reset();
+    mqtt_message_callback(NULL, &config, &msg);
+    CU_ASSERT_EQUAL(mqtt_test_publish_count(), 1);
+}
+
+void
+test_mqtt_disconnect_callback_clears_readiness(void) {
+    mqtt_test_reset();
+    mqtt_client_set_connected(true);
+    CU_ASSERT_TRUE(mqtt_client_is_connected());
+    mqtt_disconnect_callback(NULL, NULL, MOSQ_ERR_SUCCESS);
+    CU_ASSERT_FALSE(mqtt_client_is_connected());
+    mqtt_test_reset();
+    CU_ASSERT_TRUE(mqtt_client_is_connected());
 }
 
 void
@@ -622,6 +676,7 @@ test_mqtt_honors_qos_and_retain(void) {
     mqtt_connect_callback(NULL, &config, MOSQ_ERR_SUCCESS);
     CU_ASSERT_EQUAL(mqtt_test_last_subscribe_qos(), 2);
 
+    mqtt_client_reset_connection_state();
     mqtt_test_set_subscribe_result(MOSQ_ERR_INVAL);
     mqtt_connect_callback(NULL, &config, MOSQ_ERR_SUCCESS);
     CU_ASSERT_EQUAL(mqtt_test_disconnect_count(), 1);
@@ -851,14 +906,15 @@ test_mqtt_suback_handling(void) {
     mqtt_subscribe_callback(NULL, &config, 2, 1, &downgraded_qos);
     CU_ASSERT_EQUAL(mqtt_test_disconnect_count(), 0);
 #ifdef HAVE_LUA_AUTOMATION
-    CU_ASSERT_EQUAL(count_log_occurrences(log_path, "SUBACK_CONNECTED"), 2);
+    // Unsolicited/duplicate SUBACKs after an established session are ignored.
+    CU_ASSERT_EQUAL(count_log_occurrences(log_path, "SUBACK_CONNECTED"), 1);
 #endif
 
     const int rejected_qos = 0x80;
     mqtt_subscribe_callback(NULL, &config, 3, 1, &rejected_qos);
     CU_ASSERT_EQUAL(mqtt_test_disconnect_count(), 1);
 #ifdef HAVE_LUA_AUTOMATION
-    CU_ASSERT_EQUAL(count_log_occurrences(log_path, "SUBACK_CONNECTED"), 2);
+    CU_ASSERT_EQUAL(count_log_occurrences(log_path, "SUBACK_CONNECTED"), 1);
 #endif
 
     mqtt_test_reset();
@@ -867,7 +923,7 @@ test_mqtt_suback_handling(void) {
     mqtt_subscribe_callback(NULL, &config, 4, 1, NULL);
     CU_ASSERT_EQUAL(mqtt_test_disconnect_count(), 1);
 #ifdef HAVE_LUA_AUTOMATION
-    CU_ASSERT_EQUAL(count_log_occurrences(log_path, "SUBACK_CONNECTED"), 2);
+    CU_ASSERT_EQUAL(count_log_occurrences(log_path, "SUBACK_CONNECTED"), 1);
 #endif
 
     mqtt_test_reset();
@@ -875,7 +931,7 @@ test_mqtt_suback_handling(void) {
     mqtt_subscribe_callback(NULL, &config, 5, 0, &valid_qos);
     CU_ASSERT_EQUAL(mqtt_test_disconnect_count(), 1);
 #ifdef HAVE_LUA_AUTOMATION
-    CU_ASSERT_EQUAL(count_log_occurrences(log_path, "SUBACK_CONNECTED"), 2);
+    CU_ASSERT_EQUAL(count_log_occurrences(log_path, "SUBACK_CONNECTED"), 1);
 #endif
 
     mqtt_test_reset();
@@ -883,7 +939,7 @@ test_mqtt_suback_handling(void) {
     mqtt_subscribe_callback(NULL, &config, 6, 1, &invalid_qos);
     CU_ASSERT_EQUAL(mqtt_test_disconnect_count(), 1);
 #ifdef HAVE_LUA_AUTOMATION
-    CU_ASSERT_EQUAL(count_log_occurrences(log_path, "SUBACK_CONNECTED"), 2);
+    CU_ASSERT_EQUAL(count_log_occurrences(log_path, "SUBACK_CONNECTED"), 1);
 #endif
 
     mqtt_test_reset();
@@ -891,7 +947,7 @@ test_mqtt_suback_handling(void) {
     mqtt_connect_callback(NULL, &config, MOSQ_ERR_SUCCESS);
     CU_ASSERT_EQUAL(mqtt_test_disconnect_count(), 1);
 #ifdef HAVE_LUA_AUTOMATION
-    CU_ASSERT_EQUAL(count_log_occurrences(log_path, "SUBACK_CONNECTED"), 2);
+    CU_ASSERT_EQUAL(count_log_occurrences(log_path, "SUBACK_CONNECTED"), 1);
     automation_shutdown();
     close_logfile();
     mqtt_test_silence_logs();
@@ -1031,8 +1087,7 @@ test_mqtt_rejection_paths_ignore_retain(void) {
                            "823 ERROR: missing response data");
 
     mqtt_test_reset();
-    mqtt_reply_error(
-        NULL, "response", 824, MQTT_ERROR_MESSAGE, "failed", 1, true);
+    mqtt_reply_error(NULL, "response", 824, MQTT_ERROR_MESSAGE, "failed", 1);
     CU_ASSERT_EQUAL(mqtt_test_publish_count(), 1);
     CU_ASSERT_FALSE(mqtt_test_last_retain());
     CU_ASSERT_STRING_EQUAL(mqtt_test_last_payload(), "824 ERROR: failed");

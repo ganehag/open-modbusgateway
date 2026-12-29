@@ -97,11 +97,6 @@ function on_before_request(request)
     local fingerprint = operation_fingerprint(request)
     local entry = entries[cookie]
 
-    if entry ~= nil and entry.expires <= now then
-        entries[cookie] = nil
-        entry = nil
-    end
-
     if entry ~= nil then
         if entry.fingerprint ~= fingerprint then
             return false, "duplicate command ID with different payload"

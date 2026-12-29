@@ -4,7 +4,8 @@
 #include <CUnit/Automated.h>
 #include <CUnit/Basic.h>
 #include <CUnit/CUnit.h>
-#include <CUnit/Console.h>
+
+#define ADD_TEST(suite, fn) CU_add_test((suite), #fn, (fn))
 
 void test_ip_in_range(void);
 void test_ip_not_in_range(void);
@@ -29,7 +30,6 @@ void test_filter_match_hostname_pinned_selection(void);
 void test_filter_match_hostname_requires_pinned_address(void);
 void test_filter_match_clears_resolved_ip_unconditionally(void);
 void test_multiple_filters_match(void);
-void test_clear_filters(void);
 
 void test_config_parse_single_rule(void);
 void test_config_parse_serial_gateway(void);
@@ -100,6 +100,8 @@ void test_mqtt_accepts_non_terminated_payload(void);
 void test_mqtt_rejects_invalid_tcp_address(void);
 void test_mqtt_rejects_malformed_numeric_fields(void);
 void test_mqtt_parser_malformed_input_smoke(void);
+void test_mqtt_rejected_reply_rate_limited(void);
+void test_mqtt_disconnect_callback_clears_readiness(void);
 void test_mqtt_rejects_binary_or_oversized_payload(void);
 void test_mqtt_verbose_request_state_ack(void);
 void test_mqtt_verify_request_flags(void);
@@ -171,14 +173,23 @@ void test_automation_chain_aggregate_deadline(void);
 void test_automation_rejects_fifo_script(void);
 void test_automation_script_size_limit_boundary(void);
 void test_automation_submit_write_timeout_bounded(void);
+void test_automation_string_rep_instruction_budget(void);
 void test_automation_table_concat_instruction_budget(void);
 void test_automation_internal_log_flood_bounded(void);
 void test_automation_helper_uses_pinned_address(void);
 void test_automation_tcp_target_pins_resolved_ip(void);
 void test_automation_lua_deadline_exhaustion(void);
+void test_automation_retries_failed_publish(void);
+void test_automation_sort_mutation_guard(void);
+void test_automation_publish_retry_does_not_retransform(void);
+void test_automation_table_sort_budget(void);
+void test_automation_after_hook_chain_aborts(void);
+void test_automation_defers_replies_when_disconnected(void);
 #else
 void test_automation_disabled(void);
 void test_automation_disabled_delivers_results(void);
+void test_automation_disabled_defers_replies_when_disconnected(void);
+void test_automation_disabled_retries_failed_publish(void);
 #endif
 
 #endif

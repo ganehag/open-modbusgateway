@@ -12,18 +12,16 @@ LUA_DEPENDS:=
 LUA_BUILD_DEPENDS:=
 LUA_CONFIGURE_ARGS:=
 ifeq ($(CONFIG_OPEN_MODBUSGATEWAY_LUA),y)
+LUA_CONFIGURE_ARGS:=--enable-lua
 ifneq ($(wildcard $(TOPDIR)/package/utils/lua/Makefile),)
 LUA_DEPENDS:=+liblua
-LUA_BUILD_DEPENDS:=liblua
-LUA_CONFIGURE_ARGS:=--enable-lua
+LUA_BUILD_DEPENDS:=lua
 else ifneq ($(wildcard $(TOPDIR)/package/lang/luajit2/Makefile),)
 LUA_DEPENDS:=+luajit2
 LUA_BUILD_DEPENDS:=luajit2
-LUA_CONFIGURE_ARGS:=--enable-lua
 else ifneq ($(wildcard $(TOPDIR)/package/feeds/packages/lang/luajit/Makefile),)
 LUA_DEPENDS:=+luajit
 LUA_BUILD_DEPENDS:=luajit
-LUA_CONFIGURE_ARGS:=--enable-lua
 else
 $(error CONFIG_OPEN_MODBUSGATEWAY_LUA is enabled but no supported Lua package was found (looked for liblua, luajit2, and luajit))
 endif

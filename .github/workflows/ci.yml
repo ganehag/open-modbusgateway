@@ -7,40 +7,44 @@ on:
 permissions:
   contents: read
 
+env:
+  BASE_PACKAGES: >-
+    autoconf automake libtool pkg-config libcunit1-dev libmodbus-dev
+    libmosquitto-dev
+  ASAN_UBSAN_CFLAGS: >-
+    -std=c11 -g -O1 -fno-omit-frame-pointer
+    -fsanitize=address,undefined -fno-sanitize-recover=all
+  ASAN_UBSAN_LDFLAGS: -fsanitize=address,undefined
+  LUA54_PACKAGES: liblua5.4-dev
+  INTEGRATION_PACKAGES: socat mosquitto mosquitto-clients
+
 jobs:
   unit:
     runs-on: ubuntu-latest
     strategy:
       matrix:
         include:
-          - lua: "5.1"
-            packages: liblua5.1-0-dev lua5.1
+          - packages: liblua5.1-0-dev lua5.1
             syntax_target: lua-example-check
             luac: luac5.1
-          - lua: "5.2"
-            packages: liblua5.2-dev lua5.2
+          - packages: liblua5.2-dev lua5.2
             syntax_target: lua-example-check
             luac: luac5.2
-          - lua: "5.3"
-            packages: liblua5.3-dev lua5.3
+          - packages: liblua5.3-dev lua5.3
             syntax_target: lua-example-check
             luac: luac5.3
-          - lua: "5.4"
-            packages: liblua5.4-dev lua5.4
+          - packages: liblua5.4-dev lua5.4
             syntax_target: lua-example-check
             luac: luac5.4
-          - lua: "luajit"
-            packages: libluajit-5.1-dev luajit
+          - packages: libluajit-5.1-dev luajit
             syntax_target: lua-example-check-luajit
             luac: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: sudo apt-get update
-      - run: >-
-          sudo apt-get install -y autoconf automake libtool pkg-config
-          libcunit1-dev libmodbus-dev libmosquitto-dev ${{ matrix.packages }}
+      - run: sudo apt-get install -y $BASE_PACKAGES ${{ matrix.packages }}
       - run: autoreconf -fi
       - run: ./configure --enable-lua --prefix=/usr
       - name: Check Lua example syntax
@@ -50,18 +54,15 @@ jobs:
   sanitizer:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: sudo apt-get update
-      - run: >-
-          sudo apt-get install -y autoconf automake libtool pkg-config
-          libcunit1-dev libmodbus-dev libmosquitto-dev liblua5.4-dev
+      - run: sudo apt-get install -y $BASE_PACKAGES $LUA54_PACKAGES
       - run: autoreconf -fi
       - run: >-
           ./configure --enable-lua --prefix=/usr
-          CFLAGS='-std=c11 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all'
-          LDFLAGS='-fsanitize=address,undefined'
+          CFLAGS="$ASAN_UBSAN_CFLAGS" LDFLAGS="$ASAN_UBSAN_LDFLAGS"
       - name: Run unit tests under sanitizers
         env:
           UBSAN_OPTIONS: halt_on_error=1
@@ -73,19 +74,17 @@ jobs:
       ASAN_OPTIONS: detect_leaks=0
       UBSAN_OPTIONS: halt_on_error=1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: sudo apt-get update
       - run: >-
-          sudo apt-get install -y autoconf automake libtool pkg-config socat
-          mosquitto mosquitto-clients libmodbus-dev libmosquitto-dev
-          libcunit1-dev liblua5.4-dev
+          sudo apt-get install -y $BASE_PACKAGES $INTEGRATION_PACKAGES
+          $LUA54_PACKAGES
       - run: autoreconf -fi
       - run: >-
           ./configure --enable-lua --prefix=/usr
-          CFLAGS='-std=c11 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all'
-          LDFLAGS='-fsanitize=address,undefined'
+          CFLAGS="$ASAN_UBSAN_CFLAGS" LDFLAGS="$ASAN_UBSAN_LDFLAGS"
       - name: Run integration test under sanitizers
         run: make integration-check
 
@@ -94,14 +93,13 @@ jobs:
     env:
       TSAN_OPTIONS: halt_on_error=1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: sudo apt-get update
       - run: >-
-          sudo apt-get install -y autoconf automake libtool pkg-config socat
-          mosquitto mosquitto-clients libcunit1-dev libmodbus-dev
-          libmosquitto-dev liblua5.4-dev
+          sudo apt-get install -y $BASE_PACKAGES $INTEGRATION_PACKAGES
+          $LUA54_PACKAGES
       - run: sudo sysctl -w vm.mmap_rnd_bits=28 || true
       - run: autoreconf -fi
       - run: >-
@@ -116,17 +114,15 @@ jobs:
   coverage:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: sudo apt-get update
-      - run: >-
-          sudo apt-get install -y autoconf automake libtool pkg-config gcovr
-          libcunit1-dev libmodbus-dev libmosquitto-dev liblua5.4-dev
+      - run: sudo apt-get install -y $BASE_PACKAGES gcovr $LUA54_PACKAGES
       - run: autoreconf -fi
       - run: ./configure --enable-lua --prefix=/usr
       - run: make coverage
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-report
           path: coverage.txt
@@ -134,14 +130,13 @@ jobs:
   integration:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: sudo apt-get update
       - run: >-
-          sudo apt-get install -y autoconf automake libtool pkg-config socat
-          mosquitto mosquitto-clients libmodbus-dev libmosquitto-dev
-          libcunit1-dev liblua5.4-dev
+          sudo apt-get install -y $BASE_PACKAGES $INTEGRATION_PACKAGES
+          $LUA54_PACKAGES
       - run: autoreconf -fi
       - run: ./configure --enable-lua --prefix=/usr
       - run: make integration-check
@@ -149,13 +144,11 @@ jobs:
   unit_without_lua:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - run: sudo apt-get update
-      - run: >-
-          sudo apt-get install -y autoconf automake libtool pkg-config
-          libcunit1-dev libmodbus-dev libmosquitto-dev
+      - run: sudo apt-get install -y $BASE_PACKAGES
       - run: autoreconf -fi
       - run: ./configure --disable-lua --prefix=/usr
       - run: make check

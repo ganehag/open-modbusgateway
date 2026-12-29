@@ -18,6 +18,7 @@ static char last_topic[256];
 static char *last_payload = NULL;
 static size_t last_payload_length = 0;
 static int last_rc = MOSQ_ERR_SUCCESS;
+static int publish_result = MOSQ_ERR_SUCCESS;
 static int last_qos = -1;
 static bool last_retain = false;
 static int last_subscribe_qos = -1;
@@ -115,6 +116,11 @@ request_submit_internal(request_t *request) {
     return 0;
 }
 
+int
+request_worker_create(pthread_t *thread, request_t *request) {
+    return pthread_create(thread, NULL, &handle_request, request);
+}
+
 void
 request_transport_lock(const request_t *request) {
     (void)request;
@@ -181,6 +187,7 @@ mqtt_test_reset(void) {
     last_payload = NULL;
     last_payload_length = 0;
     last_rc = MOSQ_ERR_SUCCESS;
+    publish_result = MOSQ_ERR_SUCCESS;
     last_qos = -1;
     last_retain = false;
     last_subscribe_qos = -1;
@@ -196,6 +203,9 @@ mqtt_test_reset(void) {
     thread_reserve_result = 1;
     create_result = 0;
     publish_count_at_request_start = -1;
+    mqtt_client_reset_connection_state();
+    mqtt_client_set_connected(true);
+    mqtt_client_reset_rate_limits();
 }
 
 int
@@ -300,6 +310,11 @@ mqtt_test_set_create_result(int result) {
     create_result = result;
 }
 
+void
+mqtt_test_set_publish_result(int result) {
+    publish_result = result;
+}
+
 int
 mosquitto_subscribe(struct mosquitto *mosq,
                     int *mid,
@@ -392,8 +407,8 @@ mosquitto_publish(struct mosquitto *mosq,
     last_payload = copy;
     last_payload_length = copy != NULL ? copy_len : 0;
 
-    last_rc = MOSQ_ERR_SUCCESS;
-    return MOSQ_ERR_SUCCESS;
+    last_rc = publish_result;
+    return publish_result;
 }
 
 int

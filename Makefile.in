@@ -240,10 +240,8 @@ LUA_LIBS = @LUA_LIBS@
 MAKEINFO = @MAKEINFO@
 MKDIR_P = @MKDIR_P@
 MODBUS_CFLAGS = @MODBUS_CFLAGS@
-MODBUS_LDFLAGS = @MODBUS_LDFLAGS@
 MODBUS_LIBS = @MODBUS_LIBS@
 MOSQUITTO_CFLAGS = @MOSQUITTO_CFLAGS@
-MOSQUITTO_LDFLAGS = @MOSQUITTO_LDFLAGS@
 MOSQUITTO_LIBS = @MOSQUITTO_LIBS@
 OBJEXT = @OBJEXT@
 PACKAGE = @PACKAGE@
@@ -314,8 +312,6 @@ EXTRA_DIST = LICENSE README.md docs/images/timmy.svg \
     examples/automation.lua.example examples/dedup.lua.example \
     openwrt/Config.in openwrt/Makefile openwrt/openmmg.config \
     openwrt/openmmg.init \
-    openwrt/CONTROL/conffiles openwrt/CONTROL/control \
-    openwrt/CONTROL/postinst openwrt/CONTROL/prerm \
     scripts/build-teltonika-sdk-image \
     teltonika/Dockerfile teltonika/README.md teltonika/targets.sh \
     .github/workflows/build-teltonika-packages.yml \
@@ -804,7 +800,7 @@ uninstall-am:
 .PHONY: integration-check coverage
 
 @BUILD_LUA_TRUE@integration-check: all
-@BUILD_LUA_TRUE@	$(top_srcdir)/test/run_serial_gateway_integration.sh
+@BUILD_LUA_TRUE@	$(MAKE) -C test integration-check
 @BUILD_LUA_FALSE@integration-check:
 @BUILD_LUA_FALSE@	@echo "Lua integration tests require ./configure --enable-lua"
 @BUILD_LUA_FALSE@	@false

@@ -128,17 +128,15 @@ am_openmmg_tests_OBJECTS = openmmg_tests-mqtt_test_helpers.$(OBJEXT) \
 	$(am__objects_1) $(am__objects_2)
 openmmg_tests_OBJECTS = $(am_openmmg_tests_OBJECTS)
 am__DEPENDENCIES_1 =
-openmmg_tests_DEPENDENCIES = $(am__DEPENDENCIES_1) \
-	$(am__DEPENDENCIES_1) $(am__DEPENDENCIES_1)
+am__DEPENDENCIES_2 = $(am__DEPENDENCIES_1) $(am__DEPENDENCIES_1)
+openmmg_tests_DEPENDENCIES = $(am__DEPENDENCIES_2) \
+	$(am__DEPENDENCIES_1)
 openmmg_tests_LINK = $(CCLD) $(openmmg_tests_CFLAGS) $(CFLAGS) \
 	$(AM_LDFLAGS) $(LDFLAGS) -o $@
-am_request_tests_OBJECTS = request_tests-test_request.$(OBJEXT) \
-	$(top_builddir)/src/request_tests-request.$(OBJEXT)
+am_request_tests_OBJECTS = test_request.$(OBJEXT) \
+	$(top_builddir)/src/request.$(OBJEXT)
 request_tests_OBJECTS = $(am_request_tests_OBJECTS)
-request_tests_DEPENDENCIES = $(am__DEPENDENCIES_1) \
-	$(am__DEPENDENCIES_1)
-request_tests_LINK = $(CCLD) $(request_tests_CFLAGS) $(CFLAGS) \
-	$(AM_LDFLAGS) $(LDFLAGS) -o $@
+request_tests_DEPENDENCIES = $(am__DEPENDENCIES_2)
 AM_V_P = $(am__v_P_@AM_V@)
 am__v_P_ = $(am__v_P_@AM_DEFAULT_V@)
 am__v_P_0 = false
@@ -162,7 +160,7 @@ am__depfiles_remade =  \
 	$(top_builddir)/src/$(DEPDIR)/openmmg_tests-iprange.Po \
 	$(top_builddir)/src/$(DEPDIR)/openmmg_tests-log.Po \
 	$(top_builddir)/src/$(DEPDIR)/openmmg_tests-mqtt_client.Po \
-	$(top_builddir)/src/$(DEPDIR)/request_tests-request.Po \
+	$(top_builddir)/src/$(DEPDIR)/request.Po \
 	./$(DEPDIR)/openmmg_tests-mqtt_test_helpers.Po \
 	./$(DEPDIR)/openmmg_tests-test.Po \
 	./$(DEPDIR)/openmmg_tests-test_automation.Po \
@@ -171,7 +169,7 @@ am__depfiles_remade =  \
 	./$(DEPDIR)/openmmg_tests-test_filters.Po \
 	./$(DEPDIR)/openmmg_tests-test_ip_in_range.Po \
 	./$(DEPDIR)/openmmg_tests-test_mqtt_client.Po \
-	./$(DEPDIR)/request_tests-test_request.Po
+	./$(DEPDIR)/test_request.Po
 am__mv = mv -f
 AM_V_lt = $(am__v_lt_@AM_V@)
 am__v_lt_ = $(am__v_lt_@AM_DEFAULT_V@)
@@ -465,10 +463,8 @@ LUA_LIBS = @LUA_LIBS@
 MAKEINFO = @MAKEINFO@
 MKDIR_P = @MKDIR_P@
 MODBUS_CFLAGS = @MODBUS_CFLAGS@
-MODBUS_LDFLAGS = @MODBUS_LDFLAGS@
 MODBUS_LIBS = @MODBUS_LIBS@
 MOSQUITTO_CFLAGS = @MOSQUITTO_CFLAGS@
-MOSQUITTO_LDFLAGS = @MOSQUITTO_LDFLAGS@
 MOSQUITTO_LIBS = @MOSQUITTO_LIBS@
 OBJEXT = @OBJEXT@
 PACKAGE = @PACKAGE@
@@ -541,14 +537,15 @@ openmmg_tests_SOURCES = mqtt_test_helpers.c test.c test_config.c \
 	$(top_srcdir)/src/iprange.c $(top_srcdir)/src/log.c \
 	$(top_srcdir)/src/mqtt_client.c $(am__append_1) \
 	$(am__append_2)
-openmmg_tests_CFLAGS = $(CUNIT_CFLAGS) $(LUA_CFLAGS) $(MODBUS_CFLAGS) $(MOSQUITTO_CFLAGS)
-openmmg_tests_LDADD = $(CUNIT_LIBS) $(LUA_LIBS) $(MODBUS_LIBS) @PTHREAD_LIBS@
+AM_CFLAGS = $(CUNIT_CFLAGS) $(MODBUS_CFLAGS) $(MOSQUITTO_CFLAGS)
+TEST_LIBS = $(CUNIT_LIBS) $(MODBUS_LIBS) @PTHREAD_LIBS@
+openmmg_tests_CFLAGS = $(AM_CFLAGS) $(LUA_CFLAGS)
+openmmg_tests_LDADD = $(TEST_LIBS) $(LUA_LIBS)
 
 # Exercise the real src/request.c implementation in its own binary so its
 # stubs cannot collide with the mocked request functions in openmmg_tests.
 request_tests_SOURCES = test_request.c $(top_srcdir)/src/request.c
-request_tests_CFLAGS = $(CUNIT_CFLAGS) $(MODBUS_CFLAGS) $(MOSQUITTO_CFLAGS)
-request_tests_LDADD = $(CUNIT_LIBS) $(MODBUS_LIBS) @PTHREAD_LIBS@
+request_tests_LDADD = $(TEST_LIBS)
 LUAC = luac
 LUAJIT = luajit
 all: all-am
@@ -618,13 +615,13 @@ $(top_builddir)/src/openmmg_tests-automation_stub.$(OBJEXT):  \
 openmmg_tests$(EXEEXT): $(openmmg_tests_OBJECTS) $(openmmg_tests_DEPENDENCIES) $(EXTRA_openmmg_tests_DEPENDENCIES) 
 	@rm -f openmmg_tests$(EXEEXT)
 	$(AM_V_CCLD)$(openmmg_tests_LINK) $(openmmg_tests_OBJECTS) $(openmmg_tests_LDADD) $(LIBS)
-$(top_builddir)/src/request_tests-request.$(OBJEXT):  \
+$(top_builddir)/src/request.$(OBJEXT):  \
 	$(top_builddir)/src/$(am__dirstamp) \
 	$(top_builddir)/src/$(DEPDIR)/$(am__dirstamp)
 
 request_tests$(EXEEXT): $(request_tests_OBJECTS) $(request_tests_DEPENDENCIES) $(EXTRA_request_tests_DEPENDENCIES) 
 	@rm -f request_tests$(EXEEXT)
-	$(AM_V_CCLD)$(request_tests_LINK) $(request_tests_OBJECTS) $(request_tests_LDADD) $(LIBS)
+	$(AM_V_CCLD)$(LINK) $(request_tests_OBJECTS) $(request_tests_LDADD) $(LIBS)
 
 mostlyclean-compile:
 	-rm -f *.$(OBJEXT)
@@ -640,7 +637,7 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@$(top_builddir)/src/$(DEPDIR)/openmmg_tests-iprange.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@$(top_builddir)/src/$(DEPDIR)/openmmg_tests-log.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@$(top_builddir)/src/$(DEPDIR)/openmmg_tests-mqtt_client.Po@am__quote@ # am--include-marker
-@AMDEP_TRUE@@am__include@ @am__quote@$(top_builddir)/src/$(DEPDIR)/request_tests-request.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@$(top_builddir)/src/$(DEPDIR)/request.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/openmmg_tests-mqtt_test_helpers.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/openmmg_tests-test.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/openmmg_tests-test_automation.Po@am__quote@ # am--include-marker
@@ -649,7 +646,7 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/openmmg_tests-test_filters.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/openmmg_tests-test_ip_in_range.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/openmmg_tests-test_mqtt_client.Po@am__quote@ # am--include-marker
-@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/request_tests-test_request.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/test_request.Po@am__quote@ # am--include-marker
 
 $(am__depfiles_remade):
 	@$(MKDIR_P) $(@D)
@@ -882,34 +879,6 @@ openmmg_tests-test_automation_stub.obj: test_automation_stub.c
 @AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='test_automation_stub.c' object='openmmg_tests-test_automation_stub.obj' libtool=no @AMDEPBACKSLASH@
 @AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
 @am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(openmmg_tests_CFLAGS) $(CFLAGS) -c -o openmmg_tests-test_automation_stub.obj `if test -f 'test_automation_stub.c'; then $(CYGPATH_W) 'test_automation_stub.c'; else $(CYGPATH_W) '$(srcdir)/test_automation_stub.c'; fi`
-
-request_tests-test_request.o: test_request.c
-@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(request_tests_CFLAGS) $(CFLAGS) -MT request_tests-test_request.o -MD -MP -MF $(DEPDIR)/request_tests-test_request.Tpo -c -o request_tests-test_request.o `test -f 'test_request.c' || echo '$(srcdir)/'`test_request.c
-@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/request_tests-test_request.Tpo $(DEPDIR)/request_tests-test_request.Po
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='test_request.c' object='request_tests-test_request.o' libtool=no @AMDEPBACKSLASH@
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
-@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(request_tests_CFLAGS) $(CFLAGS) -c -o request_tests-test_request.o `test -f 'test_request.c' || echo '$(srcdir)/'`test_request.c
-
-request_tests-test_request.obj: test_request.c
-@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(request_tests_CFLAGS) $(CFLAGS) -MT request_tests-test_request.obj -MD -MP -MF $(DEPDIR)/request_tests-test_request.Tpo -c -o request_tests-test_request.obj `if test -f 'test_request.c'; then $(CYGPATH_W) 'test_request.c'; else $(CYGPATH_W) '$(srcdir)/test_request.c'; fi`
-@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/request_tests-test_request.Tpo $(DEPDIR)/request_tests-test_request.Po
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='test_request.c' object='request_tests-test_request.obj' libtool=no @AMDEPBACKSLASH@
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
-@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(request_tests_CFLAGS) $(CFLAGS) -c -o request_tests-test_request.obj `if test -f 'test_request.c'; then $(CYGPATH_W) 'test_request.c'; else $(CYGPATH_W) '$(srcdir)/test_request.c'; fi`
-
-$(top_builddir)/src/request_tests-request.o: $(top_builddir)/src/request.c
-@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(request_tests_CFLAGS) $(CFLAGS) -MT $(top_builddir)/src/request_tests-request.o -MD -MP -MF $(top_builddir)/src/$(DEPDIR)/request_tests-request.Tpo -c -o $(top_builddir)/src/request_tests-request.o `test -f '$(top_builddir)/src/request.c' || echo '$(srcdir)/'`$(top_builddir)/src/request.c
-@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(top_builddir)/src/$(DEPDIR)/request_tests-request.Tpo $(top_builddir)/src/$(DEPDIR)/request_tests-request.Po
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='$(top_builddir)/src/request.c' object='$(top_builddir)/src/request_tests-request.o' libtool=no @AMDEPBACKSLASH@
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
-@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(request_tests_CFLAGS) $(CFLAGS) -c -o $(top_builddir)/src/request_tests-request.o `test -f '$(top_builddir)/src/request.c' || echo '$(srcdir)/'`$(top_builddir)/src/request.c
-
-$(top_builddir)/src/request_tests-request.obj: $(top_builddir)/src/request.c
-@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(request_tests_CFLAGS) $(CFLAGS) -MT $(top_builddir)/src/request_tests-request.obj -MD -MP -MF $(top_builddir)/src/$(DEPDIR)/request_tests-request.Tpo -c -o $(top_builddir)/src/request_tests-request.obj `if test -f '$(top_builddir)/src/request.c'; then $(CYGPATH_W) '$(top_builddir)/src/request.c'; else $(CYGPATH_W) '$(srcdir)/$(top_builddir)/src/request.c'; fi`
-@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(top_builddir)/src/$(DEPDIR)/request_tests-request.Tpo $(top_builddir)/src/$(DEPDIR)/request_tests-request.Po
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='$(top_builddir)/src/request.c' object='$(top_builddir)/src/request_tests-request.obj' libtool=no @AMDEPBACKSLASH@
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
-@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(request_tests_CFLAGS) $(CFLAGS) -c -o $(top_builddir)/src/request_tests-request.obj `if test -f '$(top_builddir)/src/request.c'; then $(CYGPATH_W) '$(top_builddir)/src/request.c'; else $(CYGPATH_W) '$(srcdir)/$(top_builddir)/src/request.c'; fi`
 
 ID: $(am__tagged_files)
 	$(am__define_uniq_tagged_files); mkid -fID $$unique
@@ -1243,7 +1212,7 @@ distclean: distclean-am
 	-rm -f $(top_builddir)/src/$(DEPDIR)/openmmg_tests-iprange.Po
 	-rm -f $(top_builddir)/src/$(DEPDIR)/openmmg_tests-log.Po
 	-rm -f $(top_builddir)/src/$(DEPDIR)/openmmg_tests-mqtt_client.Po
-	-rm -f $(top_builddir)/src/$(DEPDIR)/request_tests-request.Po
+	-rm -f $(top_builddir)/src/$(DEPDIR)/request.Po
 	-rm -f ./$(DEPDIR)/openmmg_tests-mqtt_test_helpers.Po
 	-rm -f ./$(DEPDIR)/openmmg_tests-test.Po
 	-rm -f ./$(DEPDIR)/openmmg_tests-test_automation.Po
@@ -1252,7 +1221,7 @@ distclean: distclean-am
 	-rm -f ./$(DEPDIR)/openmmg_tests-test_filters.Po
 	-rm -f ./$(DEPDIR)/openmmg_tests-test_ip_in_range.Po
 	-rm -f ./$(DEPDIR)/openmmg_tests-test_mqtt_client.Po
-	-rm -f ./$(DEPDIR)/request_tests-test_request.Po
+	-rm -f ./$(DEPDIR)/test_request.Po
 	-rm -f Makefile
 distclean-am: clean-am distclean-compile distclean-generic \
 	distclean-tags
@@ -1305,7 +1274,7 @@ maintainer-clean: maintainer-clean-am
 	-rm -f $(top_builddir)/src/$(DEPDIR)/openmmg_tests-iprange.Po
 	-rm -f $(top_builddir)/src/$(DEPDIR)/openmmg_tests-log.Po
 	-rm -f $(top_builddir)/src/$(DEPDIR)/openmmg_tests-mqtt_client.Po
-	-rm -f $(top_builddir)/src/$(DEPDIR)/request_tests-request.Po
+	-rm -f $(top_builddir)/src/$(DEPDIR)/request.Po
 	-rm -f ./$(DEPDIR)/openmmg_tests-mqtt_test_helpers.Po
 	-rm -f ./$(DEPDIR)/openmmg_tests-test.Po
 	-rm -f ./$(DEPDIR)/openmmg_tests-test_automation.Po
@@ -1314,7 +1283,7 @@ maintainer-clean: maintainer-clean-am
 	-rm -f ./$(DEPDIR)/openmmg_tests-test_filters.Po
 	-rm -f ./$(DEPDIR)/openmmg_tests-test_ip_in_range.Po
 	-rm -f ./$(DEPDIR)/openmmg_tests-test_mqtt_client.Po
-	-rm -f ./$(DEPDIR)/request_tests-test_request.Po
+	-rm -f ./$(DEPDIR)/test_request.Po
 	-rm -f Makefile
 maintainer-clean-am: distclean-am maintainer-clean-generic
 
@@ -1355,6 +1324,7 @@ uninstall-am:
 run: check
 
 integration-check: $(top_builddir)/src/openmmg
+	OPENMMG_BIN="$(abs_top_builddir)/src/openmmg" \
 	$(top_srcdir)/test/run_serial_gateway_integration.sh
 
 lua-example-check:

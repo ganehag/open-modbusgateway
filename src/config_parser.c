@@ -23,14 +23,13 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <limits.h>
 #include <netdb.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-#include <unistd.h>
 
 #include "config_parser.h"
 
@@ -56,11 +55,7 @@ canonical_digit_value(unsigned char character, int base) {
 uint32_t
 strto_uint32(const char *str, const char **endptr, int base) {
     if (str == NULL || *str == '\0' || base < 2 || base > 36) {
-        errno = EINVAL;
-        if (endptr != NULL) {
-            *endptr = str;
-        }
-        return UINT32_MAX;
+        goto invalid;
     }
 
     // Canonical numbers begin with a digit, have no sign or leading whitespace,
@@ -68,19 +63,11 @@ strto_uint32(const char *str, const char **endptr, int base) {
     const char *cursor = str;
     int first_digit = canonical_digit_value((unsigned char)*cursor, base);
     if (first_digit < 0) {
-        errno = EINVAL;
-        if (endptr != NULL) {
-            *endptr = str;
-        }
-        return UINT32_MAX;
+        goto invalid;
     }
     if (first_digit == 0 && cursor[1] != '\0' &&
         canonical_digit_value((unsigned char)cursor[1], base) >= 0) {
-        errno = EINVAL;
-        if (endptr != NULL) {
-            *endptr = str;
-        }
-        return UINT32_MAX;
+        goto invalid;
     }
 
     errno = 0;
@@ -108,6 +95,13 @@ strto_uint32(const char *str, const char **endptr, int base) {
         return UINT32_MAX;
     }
     return (uint32_t)value;
+
+invalid:
+    errno = EINVAL;
+    if (endptr != NULL) {
+        *endptr = str;
+    }
+    return UINT32_MAX;
 }
 
 char *
@@ -151,7 +145,7 @@ trim_token(char *str, char trim_char, size_t len) {
     return str + i;
 }
 
-char *
+static char *
 strsep_ws(char **stringp) {
     char *begin, *end;
     begin = *stringp;
@@ -195,65 +189,6 @@ parse_uint_option(const char *value,
 }
 
 static int
-is_canonical_port_token(const char *token) {
-    if (token == NULL || token[0] < '1' || token[0] > '9') {
-        return 0;
-    }
-    return strspn(token, "0123456789") == strlen(token);
-}
-
-static int
-port_range_value_is_canonical(const char *value) {
-    if (value == NULL || value[0] == '\0' || isspace((unsigned char)value[0]) ||
-        isspace((unsigned char)value[strlen(value) - 1]) ||
-        strlen(value) >= MAX_LINE_LEN) {
-        return 0;
-    }
-
-    char buffer[MAX_LINE_LEN];
-    memset(buffer, 0, sizeof(buffer));
-    strncpy(buffer, value, sizeof(buffer) - 1);
-
-    char *token = buffer;
-    for (;;) {
-        char *separator = strchr(token, ',');
-        if (separator != NULL) {
-            *separator = '\0';
-        }
-
-        // Allow list-formatting whitespace immediately after a comma, but keep
-        // numeric tokens and range endpoints otherwise whitespace-free.
-        token = trim_left(token, strlen(token));
-        if (token[0] == '\0') {
-            return 0;
-        }
-
-        char *range = strchr(token, '-');
-        if (range != NULL) {
-            if (strchr(range + 1, '-') != NULL) {
-                return 0;
-            }
-            *range = '\0';
-            char *min_token = token;
-            char *max_token = range + 1;
-            if (!is_canonical_port_token(min_token) ||
-                !is_canonical_port_token(max_token)) {
-                return 0;
-            }
-        } else if (!is_canonical_port_token(token)) {
-            return 0;
-        }
-
-        if (separator == NULL) {
-            break;
-        }
-        token = separator + 1;
-    }
-
-    return 1;
-}
-
-static int
 parse_bool_option(const char *value, uint8_t *parsed) {
     if (strcmp(value, "true") == 0 || strcmp(value, "1") == 0) {
         *parsed = 1;
@@ -267,6 +202,11 @@ parse_bool_option(const char *value, uint8_t *parsed) {
 }
 
 static int
+tls_version_is_supported(const char *value) {
+    return strcmp(value, "tlsv1.2") == 0 || strcmp(value, "tlsv1.3") == 0;
+}
+
+static int
 copy_config_value(char *destination,
                   size_t destination_size,
                   const char *value) {
@@ -275,6 +215,65 @@ copy_config_value(char *destination,
         return -1;
     }
     memcpy(destination, value, length + 1);
+    return 0;
+}
+
+typedef struct {
+    const char *name;
+    size_t offset;
+    size_t size;
+} config_string_option_t;
+
+static const config_string_option_t mqtt_string_options[] = {
+    {"host", offsetof(config_t, host), sizeof(((config_t *)0)->host)},
+    {"run_as_user",
+     offsetof(config_t, run_as_user),
+     sizeof(((config_t *)0)->run_as_user)},
+    {"run_as_group",
+     offsetof(config_t, run_as_group),
+     sizeof(((config_t *)0)->run_as_group)},
+    {"username",
+     offsetof(config_t, username),
+     sizeof(((config_t *)0)->username)},
+    {"password",
+     offsetof(config_t, password),
+     sizeof(((config_t *)0)->password)},
+    {"client_id",
+     offsetof(config_t, client_id),
+     sizeof(((config_t *)0)->client_id)},
+    {"ca_cert_path",
+     offsetof(config_t, ca_cert_path),
+     sizeof(((config_t *)0)->ca_cert_path)},
+    {"cert_path",
+     offsetof(config_t, cert_path),
+     sizeof(((config_t *)0)->cert_path)},
+    {"key_path",
+     offsetof(config_t, key_path),
+     sizeof(((config_t *)0)->key_path)},
+    {"request_topic",
+     offsetof(config_t, request_topic),
+     sizeof(((config_t *)0)->request_topic)},
+    {"response_topic",
+     offsetof(config_t, response_topic),
+     sizeof(((config_t *)0)->response_topic)},
+};
+
+// Returns 1 when the option was handled, 0 when not a plain string option, and
+// -1 when a matched option value is too long.
+static int
+copy_mqtt_string_option(config_t *config, const char *name, const char *value) {
+    for (size_t i = 0;
+         i < sizeof(mqtt_string_options) / sizeof(mqtt_string_options[0]);
+         i++) {
+        if (strcmp(name, mqtt_string_options[i].name) != 0) {
+            continue;
+        }
+        char *destination = (char *)config + mqtt_string_options[i].offset;
+        return copy_config_value(
+                   destination, mqtt_string_options[i].size, value) == 0
+                   ? 1
+                   : -1;
+    }
     return 0;
 }
 
@@ -327,7 +326,7 @@ validate_serial_gateway_fields(const serial_gateway_t *gateway) {
         return -1;
     }
     if (memchr(gateway->device, '\0', sizeof(gateway->device)) == NULL ||
-        gateway->device[0] == '\0') {
+        gateway->device[0] != '/') {
         return -1;
     }
     if (gateway->baudrate < (int)SERIAL_GATEWAY_BAUD_MIN ||
@@ -376,6 +375,85 @@ unquote_config_value(char *value) {
     return value + 1;
 }
 
+// Decode one UTF-8 code point, rejecting malformed, overlong, surrogate, and
+// out-of-range sequences.
+static int
+utf8_decode_next(const unsigned char *cursor,
+                 uint32_t *codepoint,
+                 size_t *length) {
+    unsigned char lead = cursor[0];
+    if (lead < 0x80) {
+        *codepoint = lead;
+        *length = 1;
+        return 0;
+    }
+    if ((lead & 0xe0) == 0xc0) {
+        if ((cursor[1] & 0xc0) != 0x80) {
+            return -1;
+        }
+        *codepoint = ((uint32_t)(lead & 0x1f) << 6) | (cursor[1] & 0x3f);
+        if (*codepoint < 0x80) {
+            return -1;
+        }
+        *length = 2;
+        return 0;
+    }
+    if ((lead & 0xf0) == 0xe0) {
+        if ((cursor[1] & 0xc0) != 0x80 || (cursor[2] & 0xc0) != 0x80) {
+            return -1;
+        }
+        *codepoint = ((uint32_t)(lead & 0x0f) << 12) |
+                     ((uint32_t)(cursor[1] & 0x3f) << 6) | (cursor[2] & 0x3f);
+        if (*codepoint < 0x800 ||
+            (*codepoint >= 0xd800 && *codepoint <= 0xdfff)) {
+            return -1;
+        }
+        *length = 3;
+        return 0;
+    }
+    if ((lead & 0xf8) == 0xf0) {
+        if ((cursor[1] & 0xc0) != 0x80 || (cursor[2] & 0xc0) != 0x80 ||
+            (cursor[3] & 0xc0) != 0x80) {
+            return -1;
+        }
+        *codepoint = ((uint32_t)(lead & 0x07) << 18) |
+                     ((uint32_t)(cursor[1] & 0x3f) << 12) |
+                     ((uint32_t)(cursor[2] & 0x3f) << 6) | (cursor[3] & 0x3f);
+        if (*codepoint < 0x10000 || *codepoint > 0x10ffff) {
+            return -1;
+        }
+        *length = 4;
+        return 0;
+    }
+    return -1;
+}
+
+static int
+text_is_safe(const char *value, int allow_tab) {
+    if (value == NULL) {
+        return 0;
+    }
+    const unsigned char *cursor = (const unsigned char *)value;
+    while (*cursor != '\0') {
+        uint32_t codepoint = 0;
+        size_t length = 0;
+        if (utf8_decode_next(cursor, &codepoint, &length) != 0) {
+            return 0;
+        }
+        if ((codepoint < 0x20 && !(allow_tab && codepoint == '\t')) ||
+            codepoint == 0x7f || (codepoint >= 0x80 && codepoint <= 0x9f)) {
+            return 0;
+        }
+        cursor += length;
+    }
+    return 1;
+}
+
+static int
+config_value_is_safe_text(const char *value) {
+    return text_is_safe(value, 1);
+}
+
 static int
 ranges_fit(const range_u32_t *ranges, uint32_t maximum) {
     for (size_t i = 0; i < MAX_RANGES && ranges[i].initialized; i++) {
@@ -388,58 +466,7 @@ ranges_fit(const range_u32_t *ranges, uint32_t maximum) {
 
 static int
 is_valid_mqtt_utf8(const char *value) {
-    const unsigned char *cursor = (const unsigned char *)value;
-
-    while (*cursor != '\0') {
-        uint32_t codepoint;
-        size_t length;
-
-        if (cursor[0] <= 0x7f) {
-            codepoint = cursor[0];
-            length = 1;
-        } else if (cursor[0] >= 0xc2 && cursor[0] <= 0xdf &&
-                   (cursor[1] & 0xc0) == 0x80) {
-            codepoint = ((uint32_t)(cursor[0] & 0x1f) << 6) |
-                        (uint32_t)(cursor[1] & 0x3f);
-            length = 2;
-        } else if (cursor[0] == 0xe0 && cursor[1] >= 0xa0 &&
-                   cursor[1] <= 0xbf && (cursor[2] & 0xc0) == 0x80) {
-            codepoint = 0x800;
-            length = 3;
-        } else if (((cursor[0] >= 0xe1 && cursor[0] <= 0xec) ||
-                    (cursor[0] >= 0xee && cursor[0] <= 0xef)) &&
-                   (cursor[1] & 0xc0) == 0x80 && (cursor[2] & 0xc0) == 0x80) {
-            codepoint = 0x800;
-            length = 3;
-        } else if (cursor[0] == 0xed && cursor[1] >= 0x80 &&
-                   cursor[1] <= 0x9f && (cursor[2] & 0xc0) == 0x80) {
-            codepoint = 0x800;
-            length = 3;
-        } else if (cursor[0] == 0xf0 && cursor[1] >= 0x90 &&
-                   cursor[1] <= 0xbf && (cursor[2] & 0xc0) == 0x80 &&
-                   (cursor[3] & 0xc0) == 0x80) {
-            codepoint = 0x10000;
-            length = 4;
-        } else if (cursor[0] >= 0xf1 && cursor[0] <= 0xf3 &&
-                   (cursor[1] & 0xc0) == 0x80 && (cursor[2] & 0xc0) == 0x80 &&
-                   (cursor[3] & 0xc0) == 0x80) {
-            codepoint = 0x10000;
-            length = 4;
-        } else if (cursor[0] == 0xf4 && cursor[1] >= 0x80 &&
-                   cursor[1] <= 0x8f && (cursor[2] & 0xc0) == 0x80 &&
-                   (cursor[3] & 0xc0) == 0x80) {
-            codepoint = 0x10000;
-            length = 4;
-        } else {
-            return 0;
-        }
-
-        if (codepoint <= 0x1f || (codepoint >= 0x7f && codepoint <= 0x9f)) {
-            return 0;
-        }
-        cursor += length;
-    }
-    return 1;
+    return text_is_safe(value, 0);
 }
 
 static int
@@ -530,27 +557,26 @@ mqtt_topic_filter_matches(const char *filter, const char *topic) {
     }
 }
 
+typedef enum {
+    CONFIG_SECTION_NONE,
+    CONFIG_SECTION_RULE,
+    CONFIG_SECTION_SERIAL_GATEWAY,
+    CONFIG_SECTION_AUTOMATION,
+    CONFIG_SECTION_MQTT,
+} config_section_t;
+
 static int
 finish_config_section(config_t *config,
                       rule_t *rule,
                       serial_gateway_t *serial_gateway,
-                      int *in_config,
-                      int *in_config_rule,
-                      int *in_config_mqtt,
-                      int *in_config_serial_gateway,
-                      int *in_config_automation) {
+                      config_section_t *section) {
     int error = 0;
-    if (*in_config_rule) {
+    if (*section == CONFIG_SECTION_RULE) {
         error = handle_filter_row(config, rule);
-    } else if (*in_config_serial_gateway) {
+    } else if (*section == CONFIG_SECTION_SERIAL_GATEWAY) {
         error = handle_serial_gateway_row(config, serial_gateway);
     }
-
-    *in_config = 0;
-    *in_config_rule = 0;
-    *in_config_mqtt = 0;
-    *in_config_serial_gateway = 0;
-    *in_config_automation = 0;
+    *section = CONFIG_SECTION_NONE;
     return error;
 }
 
@@ -616,6 +642,203 @@ read_config_line(FILE *file, char *line, size_t line_size) {
     return 1;
 }
 
+static int
+parse_rule_option(rule_t *rule, const char *name, const char *value) {
+    uint32_t number = 0;
+    if (strcmp(name, "ip") == 0) {
+        if (copy_config_value(rule->ip, sizeof(rule->ip), value) != 0) {
+            return CONFIG_PARSER_ERROR_INVALID_IP;
+        }
+    } else if (strcmp(name, "port") == 0) {
+        int parse_error = parse_option_range(value, rule->port);
+        if (parse_error != 0 || !ranges_fit(rule->port, UINT16_MAX)) {
+            return CONFIG_PARSER_ERROR_INVALID_PORT;
+        }
+    } else if (strcmp(name, "slave_id") == 0) {
+        if (parse_uint_option(value, 1, 247, &number) != 0) {
+            return CONFIG_PARSER_ERROR_INVALID_SLAVE_ID;
+        }
+        rule->slave_id = (uint8_t)number;
+    } else if (strcmp(name, "function") == 0) {
+        if (parse_uint_option(value, 1, UINT8_MAX, &number) != 0) {
+            return CONFIG_PARSER_ERROR_INVALID_FUNCTION_CODE;
+        }
+        rule->function = (uint8_t)number;
+    } else if (strcmp(name, "register_address") == 0) {
+        int parse_error = parse_option_range(value, rule->register_addr);
+        if (parse_error != 0 || !ranges_fit(rule->register_addr, 65536U)) {
+            return CONFIG_PARSER_ERROR_INVALID_REGISTER_ADDRESS;
+        }
+    } else if (strcmp(name, "serial_id") == 0) {
+        if (copy_config_value(
+                rule->serial_id, sizeof(rule->serial_id), value) != 0) {
+            return CONFIG_PARSER_ERROR;
+        }
+        if (rule->serial_id[0] != '\0' &&
+            !is_valid_rule_serial_id(rule->serial_id,
+                                     sizeof(rule->serial_id))) {
+            return CONFIG_PARSER_ERROR;
+        }
+    } else {
+        return CONFIG_PARSER_ERROR;
+    }
+    return 0;
+}
+
+static int
+parse_serial_gateway_option(serial_gateway_t *gateway,
+                            const char *name,
+                            const char *value) {
+    uint32_t number = 0;
+    if (strcmp(name, "id") == 0) {
+        if (copy_config_value(gateway->id, sizeof(gateway->id), value) != 0 ||
+            !is_valid_serial_gateway_id(gateway->id, sizeof(gateway->id))) {
+            return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
+        }
+    } else if (strcmp(name, "device") == 0) {
+        if (copy_config_value(
+                gateway->device, sizeof(gateway->device), value) != 0) {
+            return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
+        }
+    } else if (strcmp(name, "baudrate") == 0) {
+        if (parse_uint_option(value,
+                              SERIAL_GATEWAY_BAUD_MIN,
+                              SERIAL_GATEWAY_BAUD_MAX,
+                              &number) != 0) {
+            return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
+        }
+        gateway->baudrate = (int)number;
+    } else if (strcmp(name, "parity") == 0) {
+        if (strcmp(value, "none") == 0) {
+            gateway->parity = 'N';
+        } else if (strcmp(value, "even") == 0) {
+            gateway->parity = 'E';
+        } else if (strcmp(value, "odd") == 0) {
+            gateway->parity = 'O';
+        } else {
+            return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
+        }
+    } else if (strcmp(name, "stop_bits") == 0) {
+        if (parse_uint_option(value, 1, 2, &number) != 0) {
+            return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
+        }
+        gateway->stop_bits = (int)number;
+    } else if (strcmp(name, "data_bits") == 0) {
+        if (parse_uint_option(value, 5, 8, &number) != 0) {
+            return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
+        }
+        gateway->data_bits = (int)number;
+    } else if (strcmp(name, "slave_id") == 0) {
+        if (parse_uint_option(value, 0, 247, &number) != 0) {
+            return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
+        }
+        gateway->slave_id = (uint8_t)number;
+    } else {
+        return CONFIG_PARSER_ERROR;
+    }
+    return 0;
+}
+
+static int
+parse_automation_option(config_t *config, const char *name, const char *value) {
+    if (strcmp(name, "script") != 0) {
+        return CONFIG_PARSER_ERROR;
+    }
+    if (copy_config_value(config->automation_script,
+                          sizeof(config->automation_script),
+                          value) != 0) {
+        return CONFIG_PARSER_ERROR;
+    }
+    return 0;
+}
+
+static int
+parse_mqtt_option(config_t *config, const char *name, const char *value) {
+    int string_result = copy_mqtt_string_option(config, name, value);
+    if (string_result < 0) {
+        return CONFIG_PARSER_ERROR;
+    }
+    if (string_result > 0) {
+        return 0;
+    }
+
+    uint32_t number = 0;
+    if (strcmp(name, "port") == 0) {
+        if (parse_uint_option(value, 1, UINT16_MAX, &number) != 0) {
+            return CONFIG_PARSER_ERROR_INVALID_PORT;
+        }
+        config->port = (uint16_t)number;
+    } else if (strcmp(name, "keepalive") == 0) {
+        if (parse_uint_option(value, 0, UINT16_MAX, &number) != 0 ||
+            (number != 0 && number < MQTT_KEEPALIVE_MIN)) {
+            return CONFIG_PARSER_ERROR;
+        }
+        config->keepalive = (uint16_t)number;
+    } else if (strcmp(name, "reconnect_delay") == 0) {
+        if (parse_uint_option(value, 1, UINT16_MAX, &number) != 0) {
+            return CONFIG_PARSER_ERROR;
+        }
+        config->reconnect_delay = (uint16_t)number;
+    } else if (strcmp(name, "max_inflight_requests") == 0) {
+        if (parse_uint_option(
+                value, 1, CONFIG_MAX_INFLIGHT_REQUESTS, &number) != 0) {
+            return CONFIG_PARSER_ERROR;
+        }
+        config->max_inflight_requests = (uint16_t)number;
+    } else if (strcmp(name, "max_request_timeout") == 0) {
+        if (parse_uint_option(value, 1, CONFIG_MAX_REQUEST_TIMEOUT, &number) !=
+            0) {
+            return CONFIG_PARSER_ERROR_INVALID_MAX_REQUEST_TIMEOUT;
+        }
+        config->max_request_timeout = (uint16_t)number;
+    } else if (strcmp(name, "qos") == 0) {
+        if (parse_uint_option(value, 0, 2, &number) != 0) {
+            return CONFIG_PARSER_ERROR;
+        }
+        config->qos = (uint8_t)number;
+    } else if (strcmp(name, "retain") == 0) {
+        if (parse_bool_option(value, &config->retain) != 0) {
+            return CONFIG_PARSER_ERROR;
+        }
+    } else if (strcmp(name, "mqtt_protocol") == 0) {
+        if (strcmp(value, "3.1") == 0) {
+            config->mqtt_protocol_version = MQTT_PROTOCOL_V31;
+        } else if (strcmp(value, "3.1.1") == 0) {
+            config->mqtt_protocol_version = MQTT_PROTOCOL_V311;
+        } else if (strcmp(value, "5") == 0) {
+            config->mqtt_protocol_version = MQTT_PROTOCOL_V5;
+        } else {
+            return CONFIG_PARSER_ERROR;
+        }
+    } else if (strcmp(name, "tls_version") == 0) {
+        if (!tls_version_is_supported(value)) {
+            return CONFIG_PARSER_ERROR_INVALID_TLS_VERSION;
+        }
+        if (copy_config_value(
+                config->tls_version, sizeof(config->tls_version), value) != 0) {
+            return CONFIG_PARSER_ERROR_INVALID_TLS_VERSION;
+        }
+    } else if (strcmp(name, "clean_session") == 0) {
+        uint8_t clean_session = 0;
+        if (parse_bool_option(value, &clean_session) != 0) {
+            return CONFIG_PARSER_ERROR;
+        }
+        if (clean_session == 0) {
+            return CONFIG_PARSER_ERROR_CLEAN_SESSION_REQUIRED;
+        }
+        config->clean_session = 1;
+    } else if (strcmp(name, "verify_ca_cert") == 0) {
+        // verify the server certificate
+        // should not be used in production
+        if (parse_bool_option(value, &config->verify_ca_cert) != 0) {
+            return CONFIG_PARSER_ERROR;
+        }
+    } else {
+        return CONFIG_PARSER_ERROR;
+    }
+    return 0;
+}
+
 int
 config_parse_file(FILE *file, config_t *config) {
     if (file == NULL || config == NULL) {
@@ -626,11 +849,7 @@ config_parse_file(FILE *file, config_t *config) {
     rule_t rule;
     serial_gateway_t serial_gateway;
 
-    int in_config = 0;
-    int in_config_rule = 0;
-    int in_config_mqtt = 0;
-    int in_config_serial_gateway = 0;
-    int in_config_automation = 0;
+    config_section_t section = CONFIG_SECTION_NONE;
     size_t rule_count = 0;
     size_t serial_gateway_count = 0;
 
@@ -654,15 +873,9 @@ config_parse_file(FILE *file, config_t *config) {
         strip_config_comment(line);
         char *row = trim(line, strlen(line));
 
-        if (in_config && strncmp(row, "config ", 7) == 0) {
-            int finish_error = finish_config_section(config,
-                                                     &rule,
-                                                     &serial_gateway,
-                                                     &in_config,
-                                                     &in_config_rule,
-                                                     &in_config_mqtt,
-                                                     &in_config_serial_gateway,
-                                                     &in_config_automation);
+        if (section != CONFIG_SECTION_NONE && strncmp(row, "config ", 7) == 0) {
+            int finish_error =
+                finish_config_section(config, &rule, &serial_gateway, &section);
             if (finish_error != 0) {
                 return finish_error;
             }
@@ -675,8 +888,7 @@ config_parse_file(FILE *file, config_t *config) {
                 return CONFIG_PARSER_ERROR;
             }
             rule_count++;
-            in_config_rule = 1;
-            in_config = 1;
+            section = CONFIG_SECTION_RULE;
             memset(&rule, 0, sizeof(rule_t)); // clear config struct
             continue;
         }
@@ -686,8 +898,7 @@ config_parse_file(FILE *file, config_t *config) {
                 return CONFIG_PARSER_ERROR;
             }
             serial_gateway_count++;
-            in_config_serial_gateway = 1;
-            in_config = 1;
+            section = CONFIG_SECTION_SERIAL_GATEWAY;
             memset(&serial_gateway, 0, sizeof(serial_gateway_t));
             serial_gateway.baudrate = RTU_DEFAULT_BAUD;
             serial_gateway.parity = RTU_DEFAULT_PARITY;
@@ -697,16 +908,14 @@ config_parse_file(FILE *file, config_t *config) {
         }
 
         if (strcmp(row, "config automation") == 0) {
-            in_config_automation = 1;
-            in_config = 1;
+            section = CONFIG_SECTION_AUTOMATION;
             continue;
         }
 
         // check for start of config mqtt, a rule is a type and config is the
         // accepted type
         if (strcmp(row, "config mqtt") == 0) {
-            in_config_mqtt = 1;
-            in_config = 1;
+            section = CONFIG_SECTION_MQTT;
             continue;
         }
 
@@ -720,12 +929,12 @@ config_parse_file(FILE *file, config_t *config) {
             continue;
         }
 
-        if (!in_config) {
+        if (section == CONFIG_SECTION_NONE) {
             return CONFIG_PARSER_ERROR;
         }
 
         // parse option
-        if (in_config) {
+        {
             char *opt_line = row;
             char *opt = strsep_ws(&opt_line);
             char *name = strsep_ws(&opt_line);
@@ -735,283 +944,42 @@ config_parse_file(FILE *file, config_t *config) {
                 return CONFIG_PARSER_ERROR;
             }
 
-            // trim option
-            opt = trim(opt, strlen(opt));
-
             // ensure this is a valid option element
             if (strcmp(opt, "option") != 0) {
                 return CONFIG_PARSER_ERROR;
             }
 
-            name = trim(name, strlen(name));
-            value = trim(value, strlen(value));
-
             value = unquote_config_value(value);
             if (value == NULL) {
                 return CONFIG_PARSER_ERROR;
             }
+            // Reject invalid UTF-8 and C0/C1 control characters in option
+            // values so config-derived strings cannot inject terminal escapes
+            // or forged log lines when later reported in errors.
+            if (!config_value_is_safe_text(value)) {
+                return CONFIG_PARSER_ERROR;
+            }
 
-            if (in_config_rule) {
-                uint32_t number = 0;
-                if (strcmp(name, "ip") == 0) {
-                    if (copy_config_value(rule.ip, sizeof(rule.ip), value) !=
-                        0) {
-                        return CONFIG_PARSER_ERROR_INVALID_IP;
-                    }
-                } else if (strcmp(name, "port") == 0) {
-                    // parse_option_port has the following signature:
-                    if (!port_range_value_is_canonical(value)) {
-                        return CONFIG_PARSER_ERROR_INVALID_PORT;
-                    }
-                    int parse_error = parse_option_range(value, rule.port);
-                    if (parse_error != 0 ||
-                        !ranges_fit(rule.port, UINT16_MAX)) {
-                        return CONFIG_PARSER_ERROR_INVALID_PORT;
-                    }
-                } else if (strcmp(name, "slave_id") == 0) {
-                    if (parse_uint_option(value, 1, 247, &number) != 0) {
-                        return CONFIG_PARSER_ERROR_INVALID_SLAVE_ID;
-                    }
-                    rule.slave_id = (uint8_t)number;
-                } else if (strcmp(name, "function") == 0) {
-                    if (parse_uint_option(value, 1, UINT8_MAX, &number) != 0) {
-                        return CONFIG_PARSER_ERROR_INVALID_FUNCTION_CODE;
-                    }
-                    rule.function = (uint8_t)number;
-                } else if (strcmp(name, "register_address") == 0) {
-                    int parse_error =
-                        parse_option_range(value, rule.register_addr);
-                    if (parse_error != 0 ||
-                        !ranges_fit(rule.register_addr, 65536U)) {
-                        return CONFIG_PARSER_ERROR_INVALID_REGISTER_ADDRESS;
-                    }
-                } else if (strcmp(name, "serial_id") == 0) {
-                    if (copy_config_value(rule.serial_id,
-                                          sizeof(rule.serial_id),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                    if (rule.serial_id[0] != '\0' &&
-                        !is_valid_rule_serial_id(rule.serial_id,
-                                                 sizeof(rule.serial_id))) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else {
-                    return CONFIG_PARSER_ERROR;
-                }
-            } else if (in_config_serial_gateway) {
-                uint32_t number = 0;
-                if (strcmp(name, "id") == 0) {
-                    if (copy_config_value(serial_gateway.id,
-                                          sizeof(serial_gateway.id),
-                                          value) != 0 ||
-                        !is_valid_serial_gateway_id(
-                            serial_gateway.id, sizeof(serial_gateway.id))) {
-                        return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
-                    }
-                } else if (strcmp(name, "device") == 0) {
-                    if (copy_config_value(serial_gateway.device,
-                                          sizeof(serial_gateway.device),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
-                    }
-                } else if (strcmp(name, "baudrate") == 0) {
-                    if (parse_uint_option(value,
-                                          SERIAL_GATEWAY_BAUD_MIN,
-                                          SERIAL_GATEWAY_BAUD_MAX,
-                                          &number) != 0) {
-                        return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
-                    }
-                    serial_gateway.baudrate = (int)number;
-                } else if (strcmp(name, "parity") == 0) {
-                    if (strcmp(value, "none") == 0) {
-                        serial_gateway.parity = 'N';
-                    } else if (strcmp(value, "even") == 0) {
-                        serial_gateway.parity = 'E';
-                    } else if (strcmp(value, "odd") == 0) {
-                        serial_gateway.parity = 'O';
-                    } else {
-                        return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
-                    }
-                } else if (strcmp(name, "stop_bits") == 0) {
-                    if (parse_uint_option(value, 1, 2, &number) != 0) {
-                        return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
-                    }
-                    serial_gateway.stop_bits = (int)number;
-                } else if (strcmp(name, "data_bits") == 0) {
-                    if (parse_uint_option(value, 5, 8, &number) != 0) {
-                        return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
-                    }
-                    serial_gateway.data_bits = (int)number;
-                } else if (strcmp(name, "slave_id") == 0) {
-                    if (parse_uint_option(value, 0, 247, &number) != 0) {
-                        return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
-                    }
-                    serial_gateway.slave_id = (uint8_t)number;
-                } else {
-                    return CONFIG_PARSER_ERROR;
-                }
-            } else if (in_config_automation) {
-                if (strcmp(name, "script") == 0) {
-                    if (copy_config_value(config->automation_script,
-                                          sizeof(config->automation_script),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else {
-                    return CONFIG_PARSER_ERROR;
-                }
-            } else if (in_config_mqtt) {
-                // MQTT config options
-                uint32_t number = 0;
-                if (strcmp(name, "host") == 0) {
-                    if (copy_config_value(
-                            config->host, sizeof(config->host), value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "port") == 0) {
-                    if (parse_uint_option(value, 1, UINT16_MAX, &number) != 0) {
-                        return CONFIG_PARSER_ERROR_INVALID_PORT;
-                    }
-                    config->port = (uint16_t)number;
-                } else if (strcmp(name, "keepalive") == 0) {
-                    if (parse_uint_option(value, 0, UINT16_MAX, &number) != 0 ||
-                        (number != 0 && number < MQTT_KEEPALIVE_MIN)) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                    config->keepalive = (uint16_t)number;
-                } else if (strcmp(name, "reconnect_delay") == 0) {
-                    if (parse_uint_option(value, 1, UINT16_MAX, &number) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                    config->reconnect_delay = (uint16_t)number;
-                } else if (strcmp(name, "max_inflight_requests") == 0) {
-                    if (parse_uint_option(
-                            value, 1, CONFIG_MAX_INFLIGHT_REQUESTS, &number) !=
-                        0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                    config->max_inflight_requests = (uint16_t)number;
-                } else if (strcmp(name, "max_request_timeout") == 0) {
-                    if (parse_uint_option(
-                            value, 1, CONFIG_MAX_REQUEST_TIMEOUT, &number) !=
-                        0) {
-                        return CONFIG_PARSER_ERROR_INVALID_MAX_REQUEST_TIMEOUT;
-                    }
-                    config->max_request_timeout = (uint16_t)number;
-                } else if (strcmp(name, "run_as_user") == 0) {
-                    if (copy_config_value(config->run_as_user,
-                                          sizeof(config->run_as_user),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "run_as_group") == 0) {
-                    if (copy_config_value(config->run_as_group,
-                                          sizeof(config->run_as_group),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "username") == 0) {
-                    if (copy_config_value(config->username,
-                                          sizeof(config->username),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "password") == 0) {
-                    if (copy_config_value(config->password,
-                                          sizeof(config->password),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "client_id") == 0) {
-                    if (copy_config_value(config->client_id,
-                                          sizeof(config->client_id),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "qos") == 0) {
-                    if (parse_uint_option(value, 0, 2, &number) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                    config->qos = (uint8_t)number;
-                } else if (strcmp(name, "retain") == 0) {
-                    if (parse_bool_option(value, &config->retain) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "mqtt_protocol") == 0) {
-                    if (strcmp(value, "3.1") == 0) {
-                        config->mqtt_protocol_version = MQTT_PROTOCOL_V31;
-                    } else if (strcmp(value, "3.1.1") == 0) {
-                        config->mqtt_protocol_version = MQTT_PROTOCOL_V311;
-                    } else if (strcmp(value, "5") == 0) {
-                        config->mqtt_protocol_version = MQTT_PROTOCOL_V5;
-                    } else {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "tls_version") == 0) {
-                    if (strcmp(value, "tlsv1.2") != 0 &&
-                        strcmp(value, "tlsv1.3") != 0) {
-                        return CONFIG_PARSER_ERROR_INVALID_TLS_VERSION;
-                    }
-
-                    if (copy_config_value(config->tls_version,
-                                          sizeof(config->tls_version),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR_INVALID_TLS_VERSION;
-                    }
-
-                } else if (strcmp(name, "clean_session") == 0) {
-                    uint8_t clean_session = 0;
-                    if (parse_bool_option(value, &clean_session) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                    if (clean_session == 0) {
-                        return CONFIG_PARSER_ERROR_CLEAN_SESSION_REQUIRED;
-                    }
-                    config->clean_session = 1;
-                } else if (strcmp(name, "ca_cert_path") == 0) {
-                    // server certificate
-                    if (copy_config_value(config->ca_cert_path,
-                                          sizeof(config->ca_cert_path),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "cert_path") == 0) {
-                    // client certificate
-                    if (copy_config_value(config->cert_path,
-                                          sizeof(config->cert_path),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "key_path") == 0) {
-                    // client key
-                    if (copy_config_value(config->key_path,
-                                          sizeof(config->key_path),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "verify_ca_cert") == 0) {
-                    // verify the server certificate
-                    // should not be used in production
-                    if (parse_bool_option(value, &config->verify_ca_cert) !=
-                        0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "request_topic") == 0) {
-                    if (copy_config_value(config->request_topic,
-                                          sizeof(config->request_topic),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else if (strcmp(name, "response_topic") == 0) {
-                    if (copy_config_value(config->response_topic,
-                                          sizeof(config->response_topic),
-                                          value) != 0) {
-                        return CONFIG_PARSER_ERROR;
-                    }
-                } else {
-                    return CONFIG_PARSER_ERROR;
-                }
+            int option_error = 0;
+            switch (section) {
+            case CONFIG_SECTION_RULE:
+                option_error = parse_rule_option(&rule, name, value);
+                break;
+            case CONFIG_SECTION_SERIAL_GATEWAY:
+                option_error =
+                    parse_serial_gateway_option(&serial_gateway, name, value);
+                break;
+            case CONFIG_SECTION_AUTOMATION:
+                option_error = parse_automation_option(config, name, value);
+                break;
+            case CONFIG_SECTION_MQTT:
+                option_error = parse_mqtt_option(config, name, value);
+                break;
+            case CONFIG_SECTION_NONE:
+                return CONFIG_PARSER_ERROR;
+            }
+            if (option_error != 0) {
+                return option_error;
             }
         }
     }
@@ -1020,15 +988,9 @@ config_parse_file(FILE *file, config_t *config) {
         return CONFIG_PARSER_ERROR;
     }
 
-    if (in_config) {
-        int finish_error = finish_config_section(config,
-                                                 &rule,
-                                                 &serial_gateway,
-                                                 &in_config,
-                                                 &in_config_rule,
-                                                 &in_config_mqtt,
-                                                 &in_config_serial_gateway,
-                                                 &in_config_automation);
+    if (section != CONFIG_SECTION_NONE) {
+        int finish_error =
+            finish_config_section(config, &rule, &serial_gateway, &section);
         if (finish_error != 0) {
             return finish_error;
         }
@@ -1066,25 +1028,35 @@ config_parse(const char *filename, config_t *config) {
     return error;
 }
 
+static int
+parse_range_number(const char *token, int invalid_error, uint32_t *value) {
+    uint32_t number = 0;
+    if (parse_uint_option(token, 0, UINT32_MAX, &number) != 0) {
+        return errno == ERANGE ? PARSE_RANGE_ERROR_OVERFLOW : invalid_error;
+    }
+    *value = number;
+    return 0;
+}
+
 // list is a list of range_u32_t, so we need to parse the option_value, and add
 // it to the list the size if fixed and defined by the MAX_RANGES constant
 int
-parse_option_range(char *option_value, range_u32_t *list) {
+parse_option_range(const char *option_value, range_u32_t *list) {
     if (option_value == NULL || list == NULL || option_value[0] == '\0') {
         return PARSE_RANGE_ERROR_INVALID_RANGE;
     }
+    size_t value_length = strlen(option_value);
     if (isspace((unsigned char)option_value[0]) ||
-        isspace((unsigned char)option_value[strlen(option_value) - 1])) {
+        isspace((unsigned char)option_value[value_length - 1])) {
         return PARSE_RANGE_ERROR_INVALID_RANGE;
     }
-    if (strlen(option_value) >= MAX_LINE_LEN) {
+    if (value_length >= MAX_LINE_LEN) {
         return PARSE_RANGE_ERROR_INVALID_RANGE;
     }
     // copy option_value to a new buffer, so we can modify it, using a fixed
     // size buffer
     char buffer[MAX_LINE_LEN];
-    memset(buffer, 0, MAX_LINE_LEN);
-    strncpy(buffer, option_value, sizeof(buffer) - 1);
+    memcpy(buffer, option_value, value_length + 1);
 
     // clear the list, just in case
     memset(list, 0, sizeof(range_u32_t) * MAX_RANGES);
@@ -1110,6 +1082,8 @@ parse_option_range(char *option_value, range_u32_t *list) {
 
         // check if token is a range
         char *range = strchr(token, '-');
+        uint32_t min = 0;
+        uint32_t max = 0;
 
         if (range != NULL) {
             // token is a range
@@ -1123,63 +1097,33 @@ parse_option_range(char *option_value, range_u32_t *list) {
                 return PARSE_RANGE_ERROR_INVALID_RANGE;
             }
 
-            errno = 0; // reset errno
-            const char *end = NULL;
-            uint32_t min = strto_uint32(token_min, &end, 10);
-            // check of overflow or underflow
-            if (errno == ERANGE) {
-                return PARSE_RANGE_ERROR_OVERFLOW;
+            int parse_error = parse_range_number(
+                token_min, PARSE_RANGE_ERROR_INVALID_RANGE, &min);
+            if (parse_error != 0) {
+                return parse_error;
             }
-            if (errno != 0 || end == token_min || *end != '\0') {
+            parse_error = parse_range_number(
+                token_max, PARSE_RANGE_ERROR_INVALID_RANGE, &max);
+            if (parse_error != 0) {
+                return parse_error;
+            }
+            if (min > max) {
                 return PARSE_RANGE_ERROR_INVALID_RANGE;
             }
-
-            errno = 0; // reset errno
-            end = NULL;
-            uint32_t max = strto_uint32(token_max, &end, 10);
-            // check of overflow or underflow
-            if (errno == ERANGE) {
-                return PARSE_RANGE_ERROR_OVERFLOW;
-            }
-            if (errno != 0 || end == token_max || *end != '\0') {
-                return PARSE_RANGE_ERROR_INVALID_RANGE;
-            }
-
-            // check for errors
-            if (errno != 0 || min > max) {
-                return PARSE_RANGE_ERROR_INVALID_RANGE;
-            }
-
-            // add range to list
-            list[i].min = min;
-            list[i].max = max;
-            list[i].initialized = 1;
-
-            // increment i
-            i++;
         } else {
-            errno = 0; // reset errno
-
             // token is a single number
-            const char *end = NULL;
-            uint32_t number = strto_uint32(token, &end, 10);
-
-            // check for errors
-            if (errno == ERANGE) {
-                return PARSE_RANGE_ERROR_OVERFLOW;
+            int parse_error = parse_range_number(
+                token, PARSE_RANGE_ERROR_INVALID_NUMBER, &min);
+            if (parse_error != 0) {
+                return parse_error;
             }
-            if (errno != 0 || end == token || *end != '\0') {
-                return PARSE_RANGE_ERROR_INVALID_NUMBER;
-            }
-
-            // add number to list
-            list[i].min = number;
-            list[i].max = number;
-            list[i].initialized = 1;
-
-            // increment i
-            i++;
+            max = min;
         }
+
+        list[i].min = min;
+        list[i].max = max;
+        list[i].initialized = 1;
+        i++;
 
         if (separator == NULL) {
             break;
@@ -1192,8 +1136,37 @@ parse_option_range(char *option_value, range_u32_t *list) {
 
 static int
 is_supported_function_code(uint8_t function) {
-    return function == 1 || function == 2 || function == 3 || function == 4 ||
-           function == 5 || function == 6 || function == 15 || function == 16;
+    return request_function_is_read(function) ||
+           request_function_is_write(function);
+}
+
+static int
+bounded_range_is_valid(uint32_t minimum, uint32_t maximum, uint32_t upper) {
+    return minimum != 0 && minimum <= maximum && maximum <= upper;
+}
+
+static int
+filter_slave_id_is_valid(uint8_t slave_id) {
+    return slave_id >= 1 && slave_id <= 247;
+}
+
+static int
+validate_rule_ranges(const range_u32_t *ranges,
+                     uint32_t upper,
+                     int error_code,
+                     int *count) {
+    int valid_count = 0;
+    for (int i = 0; i < MAX_RANGES; i++) {
+        if (ranges[i].initialized == 0) {
+            break;
+        }
+        if (!bounded_range_is_valid(ranges[i].min, ranges[i].max, upper)) {
+            return error_code;
+        }
+        valid_count++;
+    }
+    *count = valid_count;
+    return 0;
 }
 
 int
@@ -1217,34 +1190,26 @@ handle_filter_row(config_t *config, const rule_t *rule) {
     }
 
     int port_count = 0;
-    for (int i = 0; i < MAX_RANGES; i++) {
-        if (rule->port[i].initialized == 0) {
-            break;
-        }
-        if (rule->port[i].min == 0 || rule->port[i].min > rule->port[i].max ||
-            rule->port[i].max > UINT16_MAX) {
-            return CONFIG_PARSER_ERROR_INVALID_PORT;
-        }
-        port_count++;
+    int range_error = validate_rule_ranges(
+        rule->port, UINT16_MAX, CONFIG_PARSER_ERROR_INVALID_PORT, &port_count);
+    if (range_error != 0) {
+        return range_error;
     }
 
     int register_count = 0;
-    for (int i = 0; i < MAX_RANGES; i++) {
-        if (rule->register_addr[i].initialized == 0) {
-            break;
-        }
-        if (rule->register_addr[i].min == 0 ||
-            rule->register_addr[i].min > rule->register_addr[i].max ||
-            rule->register_addr[i].max > 65536U) {
-            return CONFIG_PARSER_ERROR_INVALID_REGISTER_ADDRESS;
-        }
-        register_count++;
+    range_error =
+        validate_rule_ranges(rule->register_addr,
+                             65536U,
+                             CONFIG_PARSER_ERROR_INVALID_REGISTER_ADDRESS,
+                             &register_count);
+    if (range_error != 0) {
+        return range_error;
     }
 
     if (has_ip == has_serial) {
         return CONFIG_PARSER_ERROR;
     }
-    if (rule->slave_id == 0 || rule->slave_id > 247) {
+    if (!filter_slave_id_is_valid(rule->slave_id)) {
         return CONFIG_PARSER_ERROR_INVALID_SLAVE_ID;
     }
     if (!is_supported_function_code(rule->function)) {
@@ -1260,10 +1225,6 @@ handle_filter_row(config_t *config, const rule_t *rule) {
     // would otherwise implicitly allow all ports.
     if (has_ip && port_count == 0) {
         return CONFIG_PARSER_ERROR_INVALID_PORT;
-    }
-
-    if (port_count == 0) {
-        port_count = 1;
     }
 
     iprange_t parsed_iprange;
@@ -1285,13 +1246,15 @@ handle_filter_row(config_t *config, const rule_t *rule) {
         }
     }
 
+    int port_slices = has_ip ? port_count : 1;
     filter_t *new_head = NULL;
-    for (int i = 0; i < port_count; i++) {
+    filter_t **new_tail = &new_head;
+    for (int i = 0; i < port_slices; i++) {
         uint16_t port_min = 0;
         uint16_t port_max = 0;
         uint8_t has_port_range = 0;
 
-        if (i < MAX_RANGES && rule->port[i].initialized != 0) {
+        if (has_ip) {
             port_min = (uint16_t)rule->port[i].min;
             port_max = (uint16_t)rule->port[i].max;
             has_port_range = 1;
@@ -1332,22 +1295,16 @@ handle_filter_row(config_t *config, const rule_t *rule) {
                 new_filter->serial_id[sizeof(new_filter->serial_id) - 1] = '\0';
             }
 
-            if (!new_filter->applies_tcp && !new_filter->applies_serial) {
-                free(new_filter);
-                filter_free(&new_head);
-                return CONFIG_PARSER_ERROR;
-            }
-
-            filter_add(&new_head, new_filter);
+            *new_tail = new_filter;
+            new_tail = &new_filter->next;
         }
     }
 
-    while (new_head != NULL) {
-        filter_t *next = new_head->next;
-        new_head->next = NULL;
-        filter_add(&config->head, new_head);
-        new_head = next;
+    filter_t **config_tail = &config->head;
+    while (*config_tail != NULL) {
+        config_tail = &(*config_tail)->next;
     }
+    *config_tail = new_head;
     return 0;
 }
 
@@ -1361,14 +1318,13 @@ handle_serial_gateway_row(config_t *config, serial_gateway_t *gateway) {
         return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
     }
 
-    if (serial_gateway_find(config->serial_head, gateway->id) != NULL) {
-        // Duplicate gateway IDs are ambiguous for rules and MQTT requests.
-        return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
-    }
-
+    serial_gateway_t **link = &config->serial_head;
     size_t gateway_count = 0;
-    for (serial_gateway_t *current = config->serial_head; current != NULL;
-         current = current->next) {
+    for (; *link != NULL; link = &(*link)->next) {
+        if (strcmp((*link)->id, gateway->id) == 0) {
+            // Duplicate gateway IDs are ambiguous for rules and MQTT requests.
+            return CONFIG_PARSER_ERROR_INVALID_SERIAL_GATEWAY;
+        }
         gateway_count++;
     }
     if (gateway_count >= CONFIG_MAX_SERIAL_GATEWAYS) {
@@ -1380,48 +1336,102 @@ handle_serial_gateway_row(config_t *config, serial_gateway_t *gateway) {
         return CONFIG_PARSER_ERROR;
     }
 
-    memcpy(entry->id, gateway->id, sizeof(entry->id));
-    memcpy(entry->device, gateway->device, sizeof(entry->device));
-    entry->baudrate = gateway->baudrate;
-    entry->parity = gateway->parity;
-    entry->data_bits = gateway->data_bits;
-    entry->stop_bits = gateway->stop_bits;
-    entry->slave_id = gateway->slave_id;
-
+    *entry = *gateway;
     entry->next = NULL;
-
-    if (config->serial_head == NULL) {
-        config->serial_head = entry;
-    } else {
-        serial_gateway_t *current = config->serial_head;
-        while (current->next != NULL) {
-            current = current->next;
-        }
-        current->next = entry;
-    }
-
+    *link = entry;
     return 0;
 }
 
-static int
+static void
 append_pinned_candidate(char list[][FILTER_PINNED_ADDRESS_LEN],
                         size_t *count,
                         const char *address) {
     if (count == NULL || address == NULL ||
         *count >= FILTER_MAX_PINNED_ADDRESSES) {
-        return -1;
+        return;
     }
     size_t length = strlen(address);
     if (length == 0 || length >= FILTER_PINNED_ADDRESS_LEN) {
-        return -1;
+        return;
     }
     for (size_t i = 0; i < *count; i++) {
         if (strcmp(list[i], address) == 0) {
-            return 0;
+            return;
         }
     }
     memcpy(list[*count], address, length + 1);
     (*count)++;
+}
+
+static int
+hostname_allows_loopback(const char *hostname) {
+    if (hostname == NULL) {
+        return 0;
+    }
+    if (strcasecmp(hostname, "localhost") == 0) {
+        return 1;
+    }
+    static const char suffix[] = ".localhost";
+    size_t length = strlen(hostname);
+    size_t suffix_length = sizeof(suffix) - 1;
+    return length > suffix_length &&
+           strcasecmp(hostname + length - suffix_length, suffix) == 0;
+}
+
+static int
+ipv4_address_is_special_use(const struct in_addr *address, int allow_loopback) {
+    uint32_t host = ntohl(address->s_addr);
+    if ((host & 0xFF000000U) == 0x00000000U) {
+        return 1; // 0.0.0.0/8
+    }
+    if ((host & 0xFF000000U) == 0x7F000000U) {
+        return !allow_loopback;
+    }
+    if ((host & 0xFFFF0000U) == 0xA9FE0000U) {
+        return 1; // 169.254.0.0/16
+    }
+    if ((host & 0xF0000000U) == 0xE0000000U) {
+        return 1; // multicast
+    }
+    return host == 0xFFFFFFFFU;
+}
+
+static int
+ipv6_address_is_special_use(const struct in6_addr *address,
+                            int allow_loopback) {
+    static const unsigned char nat64_well_known[12] = {
+        0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0};
+    if (IN6_IS_ADDR_UNSPECIFIED(address) || IN6_IS_ADDR_MULTICAST(address)) {
+        return 1;
+    }
+    if (IN6_IS_ADDR_LOOPBACK(address)) {
+        return !allow_loopback;
+    }
+    if (memcmp(address->s6_addr, nat64_well_known, 12) == 0) {
+        return 1; // 64:ff9b::/96 NAT64
+    }
+    if (address->s6_addr[0] == 0x00 && address->s6_addr[1] == 0x64 &&
+        address->s6_addr[2] == 0xff && address->s6_addr[3] == 0x9b &&
+        address->s6_addr[4] == 0x00 && address->s6_addr[5] == 0x01) {
+        return 1; // 64:ff9b:1::/48 local-use NAT64
+    }
+    if (address->s6_addr[0] == 0x20 && address->s6_addr[1] == 0x02) {
+        return 1; // 2002::/16 6to4
+    }
+    if (address->s6_addr[0] == 0x20 && address->s6_addr[1] == 0x01 &&
+        address->s6_addr[2] == 0x00 && address->s6_addr[3] == 0x00) {
+        return 1; // 2001::/32 Teredo
+    }
+    int ipv4_compatible = 1;
+    for (int i = 0; i < 12; i++) {
+        if (address->s6_addr[i] != 0) {
+            ipv4_compatible = 0;
+            break;
+        }
+    }
+    if (ipv4_compatible) {
+        return 1; // deprecated ::/96 IPv4-compatible range
+    }
     return 0;
 }
 
@@ -1445,11 +1455,10 @@ resolve_filter_hostname(filter_t *filter) {
 
     char ipv4[FILTER_MAX_PINNED_ADDRESSES][FILTER_PINNED_ADDRESS_LEN];
     char ipv6[FILTER_MAX_PINNED_ADDRESSES][FILTER_PINNED_ADDRESS_LEN];
-    memset(ipv4, 0, sizeof(ipv4));
-    memset(ipv6, 0, sizeof(ipv6));
     size_t ipv4_count = 0;
     size_t ipv6_count = 0;
-    int reject_scoped_or_linklocal = 0;
+    int reject_special_address = 0;
+    int allow_loopback = hostname_allows_loopback(filter->hostname);
 
     for (const struct addrinfo *entry = result; entry != NULL;
          entry = entry->ai_next) {
@@ -1457,7 +1466,6 @@ resolve_filter_hostname(filter_t *filter) {
             continue;
         }
         char address[FILTER_PINNED_ADDRESS_LEN];
-        memset(address, 0, sizeof(address));
 
         if (entry->ai_family == AF_INET) {
             if (entry->ai_addrlen < sizeof(struct sockaddr_in)) {
@@ -1465,6 +1473,10 @@ resolve_filter_hostname(filter_t *filter) {
             }
             const struct sockaddr_in *sin =
                 (const struct sockaddr_in *)(const void *)entry->ai_addr;
+            if (ipv4_address_is_special_use(&sin->sin_addr, allow_loopback)) {
+                reject_special_address = 1;
+                continue;
+            }
             if (inet_ntop(AF_INET, &sin->sin_addr, address, sizeof(address)) ==
                 NULL) {
                 continue;
@@ -1481,18 +1493,27 @@ resolve_filter_hostname(filter_t *filter) {
                 // Drop the zone identifier would silently turn a scoped or
                 // link-local target into an unreachable address. Reject the
                 // whole resolution fail-closed instead.
-                reject_scoped_or_linklocal = 1;
+                reject_special_address = 1;
                 continue;
             }
             if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
                 struct in_addr mapped;
                 memcpy(&mapped, &sin6->sin6_addr.s6_addr[12], sizeof(mapped));
+                if (ipv4_address_is_special_use(&mapped, allow_loopback)) {
+                    reject_special_address = 1;
+                    continue;
+                }
                 if (inet_ntop(AF_INET, &mapped, address, sizeof(address)) ==
                     NULL) {
                     continue;
                 }
                 append_pinned_candidate(ipv4, &ipv4_count, address);
             } else {
+                if (ipv6_address_is_special_use(&sin6->sin6_addr,
+                                                allow_loopback)) {
+                    reject_special_address = 1;
+                    continue;
+                }
                 if (inet_ntop(
                         AF_INET6, &sin6->sin6_addr, address, sizeof(address)) ==
                     NULL) {
@@ -1504,7 +1525,7 @@ resolve_filter_hostname(filter_t *filter) {
     }
     freeaddrinfo(result);
 
-    if (reject_scoped_or_linklocal) {
+    if (reject_special_address) {
         return -1;
     }
 
@@ -1551,25 +1572,23 @@ validate_filter_fields(const filter_t *filter) {
         (filter->has_port_range != 0 && filter->has_port_range != 1)) {
         return -1;
     }
-    if (!filter->applies_tcp && !filter->applies_serial) {
+    if (filter->applies_tcp == filter->applies_serial) {
         return -1;
     }
-    if (filter->applies_tcp && filter->applies_serial) {
-        return -1;
-    }
-    if (filter->slave_id == 0 || filter->slave_id > 247) {
+    if (!filter_slave_id_is_valid(filter->slave_id)) {
         return -1;
     }
     if (!is_supported_function_code(filter->function_code)) {
         return -1;
     }
-    if (filter->register_address_min == 0 ||
-        filter->register_address_min > filter->register_address_max ||
-        filter->register_address_max > 65536U) {
+    if (!bounded_range_is_valid(filter->register_address_min,
+                                filter->register_address_max,
+                                65536U)) {
         return -1;
     }
-    if (filter->has_port_range &&
-        (filter->port_min == 0 || filter->port_min > filter->port_max)) {
+    if (filter->has_port_range && !bounded_range_is_valid(filter->port_min,
+                                                          filter->port_max,
+                                                          UINT16_MAX)) {
         return -1;
     }
     if (filter->applies_tcp) {
@@ -1577,6 +1596,10 @@ validate_filter_fields(const filter_t *filter) {
             return -1;
         }
         if (!filter->has_port_range) {
+            return -1;
+        }
+        if (filter->has_ip_range &&
+            iprange_validate(&filter->iprange) != IP_CIDR_OK) {
             return -1;
         }
         if (filter->has_hostname &&
@@ -1591,75 +1614,48 @@ validate_filter_fields(const filter_t *filter) {
     return 0;
 }
 
-typedef struct {
-    char hostname[254];
-    uint8_t pinned_address_count;
-    char pinned_addresses[FILTER_MAX_PINNED_ADDRESSES]
-                         [FILTER_PINNED_ADDRESS_LEN];
-    uint8_t pinned_address_types[FILTER_MAX_PINNED_ADDRESSES];
-} hostname_resolution_cache_entry_t;
+static void
+copy_pinned_addresses(filter_t *destination, const filter_t *source) {
+    destination->pinned_address_count = source->pinned_address_count;
+    memcpy(destination->pinned_addresses,
+           source->pinned_addresses,
+           sizeof(destination->pinned_addresses));
+    memcpy(destination->pinned_address_types,
+           source->pinned_address_types,
+           sizeof(destination->pinned_address_types));
+}
 
 static int
 resolve_filter_hostnames(config_t *config) {
-    hostname_resolution_cache_entry_t *cache = NULL;
+    const filter_t *cache[CONFIG_MAX_HOSTNAME_CACHE] = {0};
     size_t cache_count = 0;
-    int result = 0;
 
     for (filter_t *filter = config->head; filter != NULL;
          filter = filter->next) {
         if (!filter->applies_tcp || !filter->has_hostname) {
             continue;
         }
-        if (cache == NULL) {
-            cache = calloc(CONFIG_MAX_HOSTNAME_CACHE, sizeof(*cache));
-            if (cache == NULL) {
-                result = CONFIG_PARSER_ERROR;
-                goto done;
-            }
-        }
 
         size_t index = 0;
-        int found = 0;
         for (; index < cache_count; index++) {
-            if (strcasecmp(cache[index].hostname, filter->hostname) == 0) {
-                found = 1;
+            if (strcasecmp(cache[index]->hostname, filter->hostname) == 0) {
                 break;
             }
         }
-        if (found) {
-            filter->pinned_address_count = cache[index].pinned_address_count;
-            memcpy(filter->pinned_addresses,
-                   cache[index].pinned_addresses,
-                   sizeof(filter->pinned_addresses));
-            memcpy(filter->pinned_address_types,
-                   cache[index].pinned_address_types,
-                   sizeof(filter->pinned_address_types));
+        if (index < cache_count) {
+            copy_pinned_addresses(filter, cache[index]);
             continue;
         }
 
         if (cache_count >= CONFIG_MAX_HOSTNAME_CACHE) {
-            result = CONFIG_PARSER_ERROR;
-            goto done;
+            return CONFIG_PARSER_ERROR;
         }
         if (resolve_filter_hostname(filter) != 0) {
-            result = CONFIG_PARSER_ERROR_HOSTNAME_RESOLUTION;
-            goto done;
+            return CONFIG_PARSER_ERROR_HOSTNAME_RESOLUTION;
         }
-        hostname_resolution_cache_entry_t *entry = &cache[cache_count++];
-        memset(entry, 0, sizeof(*entry));
-        memcpy(entry->hostname, filter->hostname, sizeof(entry->hostname));
-        entry->pinned_address_count = filter->pinned_address_count;
-        memcpy(entry->pinned_addresses,
-               filter->pinned_addresses,
-               sizeof(entry->pinned_addresses));
-        memcpy(entry->pinned_address_types,
-               filter->pinned_address_types,
-               sizeof(entry->pinned_address_types));
+        cache[cache_count++] = filter;
     }
-
-done:
-    free(cache);
-    return result;
+    return 0;
 }
 
 int
@@ -1681,70 +1677,73 @@ validate_config(config_t *config) {
         config->max_request_timeout = CONFIG_DEFAULT_MAX_REQUEST_TIMEOUT;
     }
     if (config->max_request_timeout > CONFIG_MAX_REQUEST_TIMEOUT) {
-        return -18;
+        return CONFIG_VALIDATE_ERROR_MAX_REQUEST_TIMEOUT;
     }
 
     // max_inflight_requests is not defaulted here: callers must supply a
     // concrete limit (main defaults it to 20 before parsing).
     if (config->max_inflight_requests == 0 ||
         config->max_inflight_requests > CONFIG_MAX_INFLIGHT_REQUESTS) {
-        return -19;
+        return CONFIG_VALIDATE_ERROR_MAX_INFLIGHT;
     }
 
     // Persistent MQTT sessions can queue requests while the gateway is offline
     // and replay them on reconnect even though retained requests are rejected.
     if (config->clean_session == 0) {
-        return -17;
+        return CONFIG_VALIDATE_ERROR_CLEAN_SESSION;
     }
 
     if (!is_nul_terminated(config->host, sizeof(config->host))) {
-        return -3;
+        return CONFIG_VALIDATE_ERROR_HOST;
     }
-    int valid_ipv4 = is_valid_ipv4(config->host);
-    int valid_ipv6 = is_valid_ipv6(config->host);
-    int valid_hostname = is_valid_hostname(config->host);
-
     // if all of them are false, then the hostname is invalid. is_valid_hostname
     // deliberately rejects numeric dotted strings, so valid IPv4 literals are
     // still accepted through is_valid_ipv4.
-    if (!valid_hostname && !valid_ipv4 && !valid_ipv6) {
-        return -3;
+    if (!is_valid_hostname(config->host) && !is_valid_ipv4(config->host) &&
+        !is_valid_ipv6(config->host)) {
+        return CONFIG_VALIDATE_ERROR_HOST;
     }
 
     if (config->port == 0) {
-        return -4;
+        return CONFIG_VALIDATE_ERROR_PORT;
+    }
+
+    if (config->reconnect_delay == 0) {
+        // Programmatic configs that omit reconnect_delay get the documented
+        // default rather than a zero-delay busy reconnect loop.
+        config->reconnect_delay = 5;
     }
 
     // libmosquitto accepts keepalive 0 (disabled) or values >= 5.
     if (config->keepalive != 0 && config->keepalive < MQTT_KEEPALIVE_MIN) {
-        return -14;
+        return CONFIG_VALIDATE_ERROR_KEEPALIVE;
     }
 
     // ensure client id is not empty
     if (!is_nul_terminated(config->client_id, sizeof(config->client_id)) ||
         strlen(config->client_id) == 0) {
-        return -5;
+        return CONFIG_VALIDATE_ERROR_CLIENT_ID;
     }
 
     // ensure qos is between 0 and 2
     if (config->qos > 2) {
-        return -6;
+        return CONFIG_VALIDATE_ERROR_QOS;
     }
 
     if (!is_nul_terminated(config->username, sizeof(config->username)) ||
         !is_nul_terminated(config->password, sizeof(config->password))) {
-        return -10;
+        return CONFIG_VALIDATE_ERROR_CREDENTIALS;
     }
 
     if (config->password[0] != '\0' && config->username[0] == '\0') {
-        return -10;
+        return CONFIG_VALIDATE_ERROR_CREDENTIALS;
     }
 
     if (!is_nul_terminated(config->ca_cert_path,
                            sizeof(config->ca_cert_path)) ||
         !is_nul_terminated(config->cert_path, sizeof(config->cert_path)) ||
         !is_nul_terminated(config->key_path, sizeof(config->key_path))) {
-        return -7;
+        return CONFIG_VALIDATE_ERROR_TLS_PATHS;
     }
 
     // A CA certificate enables server-only TLS. Client credentials are
@@ -1752,7 +1751,7 @@ validate_config(config_t *config) {
     if (strlen(config->cert_path) > 0 || strlen(config->key_path) > 0) {
         if (strlen(config->ca_cert_path) == 0 ||
             strlen(config->cert_path) == 0 || strlen(config->key_path) == 0) {
-            return -7;
+            return CONFIG_VALIDATE_ERROR_TLS_PATHS;
         }
     }
 
@@ -1760,26 +1759,25 @@ validate_config(config_t *config) {
         return CONFIG_PARSER_ERROR_INVALID_TLS_VERSION;
     }
     if (config->tls_version[0] != '\0' &&
-        strcmp(config->tls_version, "tlsv1.2") != 0 &&
-        strcmp(config->tls_version, "tlsv1.3") != 0) {
+        !tls_version_is_supported(config->tls_version)) {
         return CONFIG_PARSER_ERROR_INVALID_TLS_VERSION;
     }
 
     if (!is_nul_terminated(config->request_topic,
                            sizeof(config->request_topic)) ||
         !is_valid_mqtt_topic(config->request_topic, 1)) {
-        return -8;
+        return CONFIG_VALIDATE_ERROR_REQUEST_TOPIC;
     }
 
     if (!is_nul_terminated(config->response_topic,
                            sizeof(config->response_topic)) ||
         !is_valid_mqtt_topic(config->response_topic, 0)) {
-        return -9;
+        return CONFIG_VALIDATE_ERROR_RESPONSE_TOPIC;
     }
 
     if (mqtt_topic_filter_matches(config->request_topic,
                                   config->response_topic)) {
-        return -11;
+        return CONFIG_VALIDATE_ERROR_TOPIC_COLLISION;
     }
 
     for (serial_gateway_t *current = config->serial_head; current != NULL;
@@ -1787,18 +1785,18 @@ validate_config(config_t *config) {
         for (serial_gateway_t *other = current->next; other != NULL;
              other = other->next) {
             if (strncmp(current->id, other->id, sizeof(current->id)) == 0) {
-                return -13;
+                return CONFIG_VALIDATE_ERROR_DUPLICATE_SERIAL_ID;
             }
         }
         if (validate_serial_gateway_fields(current) != 0) {
-            return -15;
+            return CONFIG_VALIDATE_ERROR_SERIAL_GATEWAY;
         }
     }
 
     for (filter_t *filter = config->head; filter != NULL;
          filter = filter->next) {
         if (validate_filter_fields(filter) != 0) {
-            return -16;
+            return CONFIG_VALIDATE_ERROR_FILTER;
         }
     }
     int hostname_error = resolve_filter_hostnames(config);
@@ -1806,7 +1804,7 @@ validate_config(config_t *config) {
         return hostname_error;
     }
     if (validate_serial_rule_references(config) != 0) {
-        return -12;
+        return CONFIG_VALIDATE_ERROR_SERIAL_RULE_REF;
     }
 
     return 0;
@@ -1873,8 +1871,51 @@ is_usable_pinned_ipv6_address(const struct in6_addr *address,
     if (address == NULL || scope_id != 0) {
         return 0;
     }
-    if (IN6_IS_ADDR_LINKLOCAL(address)) {
+    if (IN6_IS_ADDR_LINKLOCAL(address) || IN6_IS_ADDR_UNSPECIFIED(address) ||
+        IN6_IS_ADDR_MULTICAST(address)) {
         return 0;
+    }
+    return 1;
+}
+
+static int
+hostname_label_is_numeric_ipv4_token(const char *label, size_t length) {
+    if (length == 0) {
+        return 0;
+    }
+    if (length >= 2 && label[0] == '0' &&
+        (label[1] == 'x' || label[1] == 'X')) {
+        if (length == 2) {
+            return 0;
+        }
+        for (size_t i = 2; i < length; i++) {
+            unsigned char character = (unsigned char)label[i];
+            if (!isxdigit(character)) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    for (size_t i = 0; i < length; i++) {
+        unsigned char character = (unsigned char)label[i];
+        if (character < '0' || character > '9') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int
+hostname_is_legacy_numeric_ipv4(const char *hostname, size_t length) {
+    size_t label_start = 0;
+    for (size_t i = 0; i <= length; i++) {
+        if (i == length || hostname[i] == '.') {
+            if (!hostname_label_is_numeric_ipv4_token(hostname + label_start,
+                                                      i - label_start)) {
+                return 0;
+            }
+            label_start = i + 1;
+        }
     }
     return 1;
 }
@@ -1889,18 +1930,10 @@ is_valid_hostname(const char *hostname) {
         return 0;
     }
 
-    // Do not accept bare numeric IPv4-looking or dotted-all-digit strings as
-    // hostnames. IPv4 literals must be validated as IPv4 addresses (e.g. by
-    // config mqtt host or rule CIDR parsing), not treated as DNS names.
-    int has_non_numeric_character = 0;
-    for (size_t i = 0; i < length; i++) {
-        unsigned char character = (unsigned char)hostname[i];
-        if (character != '.' && !(character >= '0' && character <= '9')) {
-            has_non_numeric_character = 1;
-            break;
-        }
-    }
-    if (!has_non_numeric_character) {
+    // Reject any legacy numeric IPv4 spelling lexically so behavior does not
+    // depend on libc resolver quirks (glibc accepts hex/shorthand forms while
+    // musl only recognizes standard inet_pton forms).
+    if (hostname_is_legacy_numeric_ipv4(hostname, length)) {
         return 0;
     }
 

@@ -26,6 +26,7 @@
 #include "../src/log.h"
 #include "../src/mqtt_client.h"
 #include "../src/request.h"
+#include "test.h"
 
 FILE *logfile = NULL;
 
@@ -59,7 +60,7 @@ automation_queue_modbus_result(const request_t *request,
     pthread_mutex_unlock(&modbus_result_mutex);
 }
 
-void
+int
 mqtt_reply_state(struct mosquitto *mosq,
                  const char *topic,
                  unsigned long long int cookie,
@@ -72,6 +73,7 @@ mqtt_reply_state(struct mosquitto *mosq,
     (void)state;
     (void)qos;
     (void)retain;
+    return MOSQ_ERR_SUCCESS;
 }
 
 static request_t
@@ -475,70 +477,44 @@ test_request_transport_lock_symlink_retarget_unlock(void) {
     CU_ASSERT_NOT_EQUAL_FATAL(fd_a, -1);
     close(fd_a);
 
+    char target_b[sizeof(target_a) + 8];
+    int written = snprintf(target_b, sizeof(target_b), "%s.b", target_a);
+    CU_ASSERT_TRUE_FATAL(written > 0 && (size_t)written < sizeof(target_b));
+    int fd_b = open(target_b, O_CREAT | O_RDWR | O_EXCL | O_CLOEXEC, 0600);
+    CU_ASSERT_NOT_EQUAL_FATAL(fd_b, -1);
+    close(fd_b);
+
     char alias_path[sizeof(target_a) + 16];
-    int written =
-        snprintf(alias_path, sizeof(alias_path), "%s.alias", target_a);
+    written = snprintf(alias_path, sizeof(alias_path), "%s.alias", target_a);
     CU_ASSERT_TRUE_FATAL(written > 0 && (size_t)written < sizeof(alias_path));
     CU_ASSERT_EQUAL_FATAL(symlink(target_a, alias_path), 0);
 
     request_t alias;
     request_t target;
+    request_t target_b_request;
+    request_t probe;
     memset(&alias, 0, sizeof(alias));
     memset(&target, 0, sizeof(target));
+    memset(&target_b_request, 0, sizeof(target_b_request));
+    memset(&probe, 0, sizeof(probe));
     alias.format = 1;
     target.format = 1;
+    target_b_request.format = 1;
+    probe.format = 1;
     strncpy(alias.serial_device, alias_path, sizeof(alias.serial_device) - 1);
     strncpy(target.serial_device, target_a, sizeof(target.serial_device) - 1);
+    strncpy(target_b_request.serial_device,
+            target_b,
+            sizeof(target_b_request.serial_device) - 1);
+    strncpy(probe.serial_device, target_b, sizeof(probe.serial_device) - 1);
 
     CU_ASSERT_EQUAL_FATAL(request_transport_lock_until(&alias, 0), 0);
-
-    // Pick a second file whose lock hash maps to a different mutex; holding it
-    // briefly proves the mutex is distinct from the one held by alias.
-    char target_b[sizeof(target_a) + 16] = {0};
-    int fd_b = -1;
-    request_t other;
-    memset(&other, 0, sizeof(other));
-    other.format = 1;
-    for (unsigned int attempt = 0; attempt < 64; attempt++) {
-        char candidate[sizeof(target_a) + 32];
-        written =
-            snprintf(candidate, sizeof(candidate), "%s.b%u", target_a, attempt);
-        if (written <= 0 || (size_t)written >= sizeof(candidate)) {
-            continue;
-        }
-        int candidate_fd =
-            open(candidate, O_CREAT | O_RDWR | O_EXCL | O_CLOEXEC, 0600);
-        if (candidate_fd < 0) {
-            continue;
-        }
-        memset(&other, 0, sizeof(other));
-        other.format = 1;
-        strncpy(
-            other.serial_device, candidate, sizeof(other.serial_device) - 1);
-        if (request_transport_lock_until(&other, 0) == 0) {
-            request_transport_unlock(&other);
-            fd_b = candidate_fd;
-            strncpy(target_b, candidate, sizeof(target_b) - 1);
-            break;
-        }
-        close(candidate_fd);
-        unlink(candidate);
-    }
-    CU_ASSERT_TRUE_FATAL(fd_b >= 0);
-    CU_ASSERT_TRUE_FATAL(target_b[0] != '\0');
 
     // Retarget the symlink while the lock is held; unlock must release the
     // original mutex recorded at acquisition time.
     CU_ASSERT_EQUAL_FATAL(unlink(alias_path), 0);
     CU_ASSERT_EQUAL_FATAL(symlink(target_b, alias_path), 0);
     request_transport_unlock(&alias);
-
-    request_t target_b_request;
-    memset(&target_b_request, 0, sizeof(target_b_request));
-    target_b_request.format = 1;
-    strncpy(target_b_request.serial_device,
-            target_b,
-            sizeof(target_b_request.serial_device) - 1);
 
     CU_ASSERT_EQUAL(request_transport_lock_until(&target, 0), 0);
     request_transport_unlock(&target);
@@ -547,29 +523,53 @@ test_request_transport_lock_symlink_retarget_unlock(void) {
     // A second unlock on the already-unlocked request (now pointing at B via
     // the retargeted symlink) must not release B's mutex.
     request_transport_unlock(&alias);
-    request_t probe;
-    memset(&probe, 0, sizeof(probe));
-    probe.format = 1;
-    strncpy(probe.serial_device, target_b, sizeof(probe.serial_device) - 1);
     CU_ASSERT_EQUAL(request_transport_lock_until(&probe, 0), -1);
     request_transport_unlock(&target_b_request);
     CU_ASSERT_EQUAL(request_transport_lock_until(&probe, 0), 0);
     request_transport_unlock(&probe);
 
-    close(fd_b);
     unlink(alias_path);
     unlink(target_b);
     unlink(target_a);
 }
 
-static unsigned long
-test_transport_lock_hash(const char *text) {
-    unsigned long hash = 5381;
-    for (const unsigned char *cursor = (const unsigned char *)text; *cursor;
-         cursor++) {
-        hash = ((hash << 5) + hash) + *cursor;
-    }
-    return hash % 32;
+void
+test_request_transport_lock_distinct_devices(void) {
+    char first_path[] = "/tmp/openmmg-lock-distinct-a-XXXXXX";
+    char second_path[] = "/tmp/openmmg-lock-distinct-b-XXXXXX";
+    int first_fd = mkstemp(first_path);
+    CU_ASSERT_NOT_EQUAL_FATAL(first_fd, -1);
+    close(first_fd);
+    int second_fd = mkstemp(second_path);
+    CU_ASSERT_NOT_EQUAL_FATAL(second_fd, -1);
+    close(second_fd);
+
+    request_t first;
+    request_t second;
+    request_t probe_first;
+    memset(&first, 0, sizeof(first));
+    memset(&second, 0, sizeof(second));
+    memset(&probe_first, 0, sizeof(probe_first));
+    first.format = 1;
+    second.format = 1;
+    probe_first.format = 1;
+    strncpy(first.serial_device, first_path, sizeof(first.serial_device) - 1);
+    strncpy(
+        second.serial_device, second_path, sizeof(second.serial_device) - 1);
+    strncpy(probe_first.serial_device,
+            first_path,
+            sizeof(probe_first.serial_device) - 1);
+
+    CU_ASSERT_EQUAL_FATAL(request_transport_lock_until(&first, 0), 0);
+    CU_ASSERT_EQUAL(request_transport_lock_until(&second, 0), 0);
+    request_transport_unlock(&second);
+    CU_ASSERT_EQUAL(request_transport_lock_until(&probe_first, 0), -1);
+    request_transport_unlock(&first);
+    CU_ASSERT_EQUAL(request_transport_lock_until(&probe_first, 0), 0);
+    request_transport_unlock(&probe_first);
+
+    unlink(first_path);
+    unlink(second_path);
 }
 
 void
@@ -579,55 +579,38 @@ test_request_transport_lock_symlink_removal_unlock(void) {
     CU_ASSERT_NOT_EQUAL_FATAL(target_fd, -1);
     close(target_fd);
 
-    char resolved[PATH_MAX];
-    CU_ASSERT_PTR_NOT_NULL_FATAL(realpath(target_path, resolved));
-    unsigned long target_index = test_transport_lock_hash(resolved);
-
-    char alias_path[sizeof(target_path) + 32] = {0};
-    for (unsigned int attempt = 0; attempt < 256; attempt++) {
-        char candidate[sizeof(alias_path)];
-        int written = snprintf(
-            candidate, sizeof(candidate), "%s.alias%u", target_path, attempt);
-        if (written <= 0 || (size_t)written >= sizeof(candidate)) {
-            continue;
-        }
-        if (test_transport_lock_hash(candidate) == target_index) {
-            continue;
-        }
-        if (symlink(target_path, candidate) != 0) {
-            continue;
-        }
-        strncpy(alias_path, candidate, sizeof(alias_path) - 1);
-        break;
-    }
-    CU_ASSERT_TRUE_FATAL(alias_path[0] != '\0');
+    char alias_path[sizeof(target_path) + 16];
+    int written =
+        snprintf(alias_path, sizeof(alias_path), "%s.alias", target_path);
+    CU_ASSERT_TRUE_FATAL(written > 0 && (size_t)written < sizeof(alias_path));
+    CU_ASSERT_EQUAL_FATAL(symlink(target_path, alias_path), 0);
 
     request_t alias;
     request_t target;
+    request_t fresh;
+    request_t probe;
     memset(&alias, 0, sizeof(alias));
     memset(&target, 0, sizeof(target));
+    memset(&fresh, 0, sizeof(fresh));
+    memset(&probe, 0, sizeof(probe));
     alias.format = 1;
     target.format = 1;
+    fresh.format = 1;
+    probe.format = 1;
     strncpy(alias.serial_device, alias_path, sizeof(alias.serial_device) - 1);
     strncpy(
         target.serial_device, target_path, sizeof(target.serial_device) - 1);
+    strncpy(fresh.serial_device, target_path, sizeof(fresh.serial_device) - 1);
+    strncpy(probe.serial_device, target_path, sizeof(probe.serial_device) - 1);
 
     CU_ASSERT_EQUAL_FATAL(request_transport_lock_until(&alias, 0), 0);
     // Remove the symlink while held; unlock must still release the original
-    // mutex instead of falling back to the now-raw path hash.
+    // mutex instead of falling back to the now-raw path.
     CU_ASSERT_EQUAL_FATAL(unlink(alias_path), 0);
     request_transport_unlock(&alias);
 
     CU_ASSERT_EQUAL(request_transport_lock_until(&target, 0), 0);
-    request_t fresh;
-    memset(&fresh, 0, sizeof(fresh));
-    fresh.format = 1;
-    strncpy(fresh.serial_device, target_path, sizeof(fresh.serial_device) - 1);
     request_transport_unlock(&fresh);
-    request_t probe;
-    memset(&probe, 0, sizeof(probe));
-    probe.format = 1;
-    strncpy(probe.serial_device, target_path, sizeof(probe.serial_device) - 1);
     CU_ASSERT_EQUAL(request_transport_lock_until(&probe, 0), -1);
     request_transport_unlock(&target);
     CU_ASSERT_EQUAL(request_transport_lock_until(&probe, 0), 0);
@@ -689,12 +672,17 @@ test_request_serial_device_lock_helper(void) {
     CU_ASSERT_EQUAL(flock(probe_fd, LOCK_UN), 0);
     close(probe_fd);
 
+    char missing_path[] = "/tmp/openmmg-serial-lock-missing-XXXXXX";
+    int missing_fd = mkstemp(missing_path);
+    CU_ASSERT_NOT_EQUAL_FATAL(missing_fd, -1);
+    close(missing_fd);
+    CU_ASSERT_EQUAL_FATAL(unlink(missing_path), 0);
+
     request_t missing;
     memset(&missing, 0, sizeof(missing));
     missing.format = 1;
-    strncpy(missing.serial_device,
-            "/tmp/openmmg-serial-lock-missing-path",
-            sizeof(missing.serial_device) - 1);
+    strncpy(
+        missing.serial_device, missing_path, sizeof(missing.serial_device) - 1);
     locked_fd = 42;
     reason[0] = '\0';
     CU_ASSERT_EQUAL(request_serial_device_lock(
@@ -708,15 +696,19 @@ test_request_serial_device_lock_helper(void) {
 
 void
 test_request_transport_lock_waits_for_release(void) {
+    char release_path[] = "/tmp/openmmg-test-release-XXXXXX";
+    int release_fd = mkstemp(release_path);
+    CU_ASSERT_NOT_EQUAL_FATAL(release_fd, -1);
+    close(release_fd);
+    CU_ASSERT_EQUAL_FATAL(unlink(release_path), 0);
+
     request_t first;
     request_t second;
     memset(&first, 0, sizeof(first));
     memset(&second, 0, sizeof(second));
     first.format = 1;
     second.format = 1;
-    strncpy(first.serial_device,
-            "/dev/openmmg-test-release",
-            sizeof(first.serial_device) - 1);
+    strncpy(first.serial_device, release_path, sizeof(first.serial_device) - 1);
     strncpy(second.serial_device,
             first.serial_device,
             sizeof(second.serial_device) - 1);
@@ -811,6 +803,31 @@ test_request_inflight_limit(void) {
 }
 
 void
+test_request_inflight_limit_large(void) {
+    const unsigned int large_limit = 65536U;
+    request_set_inflight_limit(large_limit);
+    unsigned int reserved = 0;
+    int reserved_all = 1;
+    for (unsigned int i = 0; i < large_limit; i++) {
+        if (!request_thread_reserve()) {
+            reserved_all = 0;
+            break;
+        }
+        reserved++;
+    }
+    CU_ASSERT_TRUE(reserved_all);
+    CU_ASSERT_EQUAL(reserved, large_limit);
+    // The active counter must not wrap at 16 bits while all slots are occupied.
+    CU_ASSERT_EQUAL(request_wait_for_completion(0), -1);
+    CU_ASSERT_EQUAL(request_thread_reserve(), 0);
+    for (unsigned int i = 0; i < reserved; i++) {
+        request_thread_release();
+    }
+    request_set_inflight_limit(DEFAULT_MAX_INFLIGHT_REQUESTS);
+    CU_ASSERT_EQUAL(request_wait_for_completion(0), 0);
+}
+
+void
 test_request_shutdown_rejects_new_work(void) {
     CU_ASSERT_FALSE(request_is_shutting_down());
     request_begin_shutdown();
@@ -821,6 +838,20 @@ test_request_shutdown_rejects_new_work(void) {
     CU_ASSERT_EQUAL(request_submit_internal(&request), -1);
     CU_ASSERT_EQUAL(request_submit_internal(NULL), -1);
     CU_ASSERT_EQUAL(request_wait_for_completion(0), 0);
+
+    request_t lock_request = make_valid_request();
+    lock_request.format = 1;
+    strncpy(lock_request.serial_device,
+            "/dev/null",
+            sizeof(lock_request.serial_device) - 1);
+    CU_ASSERT_EQUAL(request_transport_lock_until(&lock_request, 0), -1);
+    int locked_fd = -2;
+    char reason[64] = {0};
+    CU_ASSERT_EQUAL(request_serial_device_lock(
+                        &lock_request, 0, &locked_fd, reason, sizeof(reason)),
+                    -1);
+    CU_ASSERT_EQUAL(locked_fd, -1);
+    CU_ASSERT_STRING_EQUAL(reason, "shutting down");
 }
 
 struct modbus_test_server {
@@ -1072,71 +1103,35 @@ main(void) {
     }
 
     CU_pSuite validation = CU_add_suite("Request validation", NULL, NULL);
-    CU_add_test(validation,
-                "test_request_validate_timeout_and_slave",
-                test_request_validate_timeout_and_slave);
-    CU_add_test(validation,
-                "test_request_validate_function_whitelist",
-                test_request_validate_function_whitelist);
-    CU_add_test(validation,
-                "test_request_validate_counts",
-                test_request_validate_counts);
-    CU_add_test(validation,
-                "test_request_validate_address_bounds",
-                test_request_validate_address_bounds);
+    ADD_TEST(validation, test_request_validate_timeout_and_slave);
+    ADD_TEST(validation, test_request_validate_function_whitelist);
+    ADD_TEST(validation, test_request_validate_counts);
+    ADD_TEST(validation, test_request_validate_address_bounds);
 
     CU_pSuite joining = CU_add_suite("Join registers", NULL, NULL);
-    CU_add_test(joining,
-                "test_join_regs_str_formatting",
-                test_join_regs_str_formatting);
-    CU_add_test(joining, "test_join_regs_str_large", test_join_regs_str_large);
-    CU_add_test(joining,
-                "test_join_regs_str_empty_and_null",
-                test_join_regs_str_empty_and_null);
-    CU_add_test(
-        joining, "test_join_regs_str_overflow", test_join_regs_str_overflow);
+    ADD_TEST(joining, test_join_regs_str_formatting);
+    ADD_TEST(joining, test_join_regs_str_large);
+    ADD_TEST(joining, test_join_regs_str_empty_and_null);
+    ADD_TEST(joining, test_join_regs_str_overflow);
 
     CU_pSuite transport = CU_add_suite("Request transport locks", NULL, NULL);
-    CU_add_test(transport,
-                "test_request_transport_lock_non_rtu",
-                test_request_transport_lock_non_rtu);
-    CU_add_test(transport,
-                "test_request_transport_lock_contention_and_timeout",
-                test_request_transport_lock_contention_and_timeout);
-    CU_add_test(transport,
-                "test_request_transport_lock_canonical_identity",
-                test_request_transport_lock_canonical_identity);
-    CU_add_test(transport,
-                "test_request_transport_lock_symlink_retarget_unlock",
-                test_request_transport_lock_symlink_retarget_unlock);
-    CU_add_test(transport,
-                "test_request_transport_lock_symlink_removal_unlock",
-                test_request_transport_lock_symlink_removal_unlock);
-    CU_add_test(transport,
-                "test_request_serial_device_lock_helper",
-                test_request_serial_device_lock_helper);
-    CU_add_test(transport,
-                "test_request_serial_device_lock_pinned_path",
-                test_request_serial_device_lock_pinned_path);
-    CU_add_test(transport,
-                "test_request_transport_lock_waits_for_release",
-                test_request_transport_lock_waits_for_release);
+    ADD_TEST(transport, test_request_transport_lock_non_rtu);
+    ADD_TEST(transport, test_request_transport_lock_contention_and_timeout);
+    ADD_TEST(transport, test_request_transport_lock_canonical_identity);
+    ADD_TEST(transport, test_request_transport_lock_symlink_retarget_unlock);
+    ADD_TEST(transport, test_request_transport_lock_symlink_removal_unlock);
+    ADD_TEST(transport, test_request_serial_device_lock_helper);
+    ADD_TEST(transport, test_request_serial_device_lock_pinned_path);
+    ADD_TEST(transport, test_request_transport_lock_distinct_devices);
+    ADD_TEST(transport, test_request_transport_lock_waits_for_release);
 
     CU_pSuite lifecycle = CU_add_suite("Request lifecycle", NULL, NULL);
-    CU_add_test(lifecycle,
-                "test_request_reserve_and_wait",
-                test_request_reserve_and_wait);
-    CU_add_test(
-        lifecycle, "test_request_inflight_limit", test_request_inflight_limit);
-    CU_add_test(lifecycle,
-                "test_handle_request_uses_resolved_ip",
-                test_handle_request_uses_resolved_ip);
-    CU_add_test(lifecycle,
-                "test_handle_request_hostname_requires_resolved_ip",
-                test_handle_request_hostname_requires_resolved_ip);
-    CU_add_test(lifecycle,
-                "test_request_shutdown_rejects_new_work",
-                test_request_shutdown_rejects_new_work);
+    ADD_TEST(lifecycle, test_request_reserve_and_wait);
+    ADD_TEST(lifecycle, test_request_inflight_limit);
+    ADD_TEST(lifecycle, test_request_inflight_limit_large);
+    ADD_TEST(lifecycle, test_handle_request_uses_resolved_ip);
+    ADD_TEST(lifecycle, test_handle_request_hostname_requires_resolved_ip);
+    ADD_TEST(lifecycle, test_request_shutdown_rejects_new_work);
 
     CU_basic_set_mode(CU_BRM_VERBOSE);
     CU_basic_run_tests();

@@ -2,8 +2,7 @@
 #define IPRANGE_H
 
 #include <netinet/in.h>
-
-typedef struct in6_addr ip6addr_t;
+#include <stdint.h>
 
 typedef struct {
     struct in6_addr ipaddr;
@@ -24,9 +23,11 @@ typedef struct {
 
 int ip_in_range(const char *ip, const iprange_t *range);
 int ip_cidr_to_in6(const char *ip_cidr, iprange_t *range);
-int cidr_to_netmask(const int cidr, struct in6_addr *netmask);
-const char *ip_cidr_strerror(const int error_code);
-int in6_addr_to_string(const struct in6_addr *addr, char *str);
+// Validate a programmatically constructed range: netmask must be a nonzero,
+// contiguous prefix and must not ambiguously overlap ::ffff:0:0/96.
+int iprange_validate(const iprange_t *range);
+int cidr_to_netmask(int cidr, struct in6_addr *netmask);
+const char *ip_cidr_strerror(int error_code);
 
 uint8_t in6_to_cidr_netmask(const struct in6_addr *addr);
 

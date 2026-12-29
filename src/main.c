@@ -21,7 +21,6 @@
 #include "config.h"
 #endif
 
-#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -34,7 +33,6 @@
 #include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -75,9 +73,10 @@ const char pidfile_path[] = "/var/run/openmmg.pid";
 #endif
 
 static int daemon_pidfile_fd = -1;
-static int daemon_pidfile_active = 0;
 static int daemon_status_fd = -1;
 static int config_lock_fd = -1;
+static int config_inode_lock_fd = -1;
+static char loaded_config_directory[PATH_MAX];
 
 typedef struct {
     int drop_user;
@@ -188,53 +187,21 @@ sleep_interruptible_seconds(unsigned int seconds) {
 }
 
 static int
-mqtt_connect_error_is_transient(int rc) {
-    switch (rc) {
-    case MOSQ_ERR_ERRNO:
-        switch (errno) {
-        case EINPROGRESS:
-        case EALREADY:
-        case EAGAIN:
-#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
-        case EWOULDBLOCK:
-#endif
-        case ECONNREFUSED:
-        case ECONNRESET:
-        case ECONNABORTED:
-        case ETIMEDOUT:
-        case ENETDOWN:
-        case ENETUNREACH:
-        case ENETRESET:
-        case EHOSTDOWN:
-        case EHOSTUNREACH:
-        case EPIPE:
-        case ENOTCONN:
-        case EADDRNOTAVAIL:
-            return 1;
-        default:
-            return 0;
-        }
-    case MOSQ_ERR_EAI:
-    case MOSQ_ERR_NO_CONN:
-    case MOSQ_ERR_CONN_REFUSED:
-    case MOSQ_ERR_CONN_LOST:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-static int
 resolve_relative_path(const char *config_dir,
                       char *path,
                       size_t path_size,
                       const char *label) {
-    if (path[0] == '\0' || path[0] == '/') {
+    if (path[0] == '\0') {
         return 0;
     }
 
     char joined[PATH_MAX];
-    int written = snprintf(joined, sizeof(joined), "%s/%s", config_dir, path);
+    int written;
+    if (path[0] == '/') {
+        written = snprintf(joined, sizeof(joined), "%s", path);
+    } else {
+        written = snprintf(joined, sizeof(joined), "%s/%s", config_dir, path);
+    }
     if (written < 0 || (size_t)written >= sizeof(joined)) {
         flog(NULL,
              "unable to resolve %s path '%s': path too long\n",
@@ -251,6 +218,20 @@ resolve_relative_path(const char *config_dir,
              path,
              strerror(errno));
         return -1;
+    }
+    if (geteuid() == 0) {
+        struct stat info;
+        if (stat(resolved, &info) != 0 || !S_ISREG(info.st_mode) ||
+            info.st_nlink != 1 || info.st_uid != 0 ||
+            (info.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+            flog(NULL,
+                 "refusing %s path '%s': root-owned, single-link, "
+                 "non-group/world-writable regular file required when "
+                 "running as root\n",
+                 label,
+                 resolved);
+            return -1;
+        }
     }
 
     size_t length = strlen(resolved);
@@ -270,18 +251,11 @@ resolve_config_relative_paths(const char *config_path, config_t *config) {
     char config_dir[PATH_MAX];
     char config_resolved[PATH_MAX];
     char *directory = NULL;
-    if (realpath(config_path, config_resolved) != NULL) {
-        int written =
-            snprintf(config_dir, sizeof(config_dir), "%s", config_resolved);
-        if (written < 0 || (size_t)written >= sizeof(config_dir)) {
-            flog(NULL, "unable to determine config directory\n");
-            return -1;
-        }
+    if (loaded_config_directory[0] != '\0') {
+        directory = loaded_config_directory;
+    } else if (realpath(config_path, config_resolved) != NULL) {
+        memcpy(config_dir, config_resolved, strlen(config_resolved) + 1);
         directory = dirname(config_dir);
-        if (directory == NULL) {
-            flog(NULL, "unable to determine config directory\n");
-            return -1;
-        }
     } else {
         int saved_errno = errno;
         struct stat info;
@@ -306,23 +280,30 @@ resolve_config_relative_paths(const char *config_path, config_t *config) {
         directory = config_dir;
     }
 
-    if (resolve_relative_path(directory,
-                              config->automation_script,
-                              sizeof(config->automation_script),
-                              "automation script") != 0 ||
-        resolve_relative_path(directory,
-                              config->ca_cert_path,
-                              sizeof(config->ca_cert_path),
-                              "TLS CA certificate") != 0 ||
-        resolve_relative_path(directory,
-                              config->cert_path,
-                              sizeof(config->cert_path),
-                              "TLS client certificate") != 0 ||
-        resolve_relative_path(directory,
-                              config->key_path,
-                              sizeof(config->key_path),
-                              "TLS client key") != 0) {
-        return -1;
+    struct {
+        char *path;
+        size_t size;
+        const char *label;
+    } relative_paths[] = {
+        {config->automation_script,
+         sizeof(config->automation_script),
+         "automation script"},
+        {config->ca_cert_path,
+         sizeof(config->ca_cert_path),
+         "TLS CA certificate"},
+        {config->cert_path,
+         sizeof(config->cert_path),
+         "TLS client certificate"},
+        {config->key_path, sizeof(config->key_path), "TLS client key"},
+    };
+    for (size_t i = 0; i < sizeof(relative_paths) / sizeof(relative_paths[0]);
+         i++) {
+        if (resolve_relative_path(directory,
+                                  relative_paths[i].path,
+                                  relative_paths[i].size,
+                                  relative_paths[i].label) != 0) {
+            return -1;
+        }
     }
     return 0;
 }
@@ -352,16 +333,13 @@ unlink_locked_pidfile_fd(int fd) {
 
 static void
 unlink_pidfile(void) {
-    if (!daemon_pidfile_active) {
+    if (daemon_pidfile_fd < 0) {
         return;
     }
-
-    daemon_pidfile_active = 0;
-    if (daemon_pidfile_fd >= 0) {
-        unlink_locked_pidfile_fd(daemon_pidfile_fd);
-        close(daemon_pidfile_fd);
-        daemon_pidfile_fd = -1;
-    }
+    int fd = daemon_pidfile_fd;
+    daemon_pidfile_fd = -1;
+    unlink_locked_pidfile_fd(fd);
+    close(fd);
 }
 
 static void
@@ -400,6 +378,54 @@ move_fd_above_stderr(int fd) {
 }
 
 static int
+open_retry(const char *path, int flags, mode_t mode) {
+    int fd;
+    do {
+        fd = open(path, flags, mode);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static int
+openat_retry(int dirfd, const char *path, int flags, mode_t mode) {
+    int fd;
+    do {
+        fd = openat(dirfd, path, flags, mode);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static int
+split_parent_base(const char *path,
+                  char *parent,
+                  size_t parent_size,
+                  const char **base) {
+    if (path == NULL || parent == NULL || base == NULL || parent_size == 0) {
+        return -1;
+    }
+    size_t length = strlen(path);
+    if (length >= parent_size) {
+        return -1;
+    }
+    const char *slash = strrchr(path, '/');
+    if (slash == NULL) {
+        parent[0] = '.';
+        parent[1] = '\0';
+        *base = path;
+    } else if (slash == path) {
+        parent[0] = '/';
+        parent[1] = '\0';
+        *base = slash + 1;
+    } else {
+        size_t dir_length = (size_t)(slash - path);
+        memcpy(parent, path, dir_length);
+        parent[dir_length] = '\0';
+        *base = slash + 1;
+    }
+    return 0;
+}
+
+static int
 config_path_is_fd_alias(const char *path) {
     return strcmp(path, "/dev/stdin") == 0 ||
            strncmp(path, "/dev/fd/", 7) == 0 ||
@@ -428,229 +454,266 @@ hash_config_lock_key(const char *canonical_path, char *out, size_t out_size) {
 }
 
 static int
+copy_lock_key(char *key, size_t key_size, const char *value) {
+    if (value == NULL || strlen(value) >= key_size) {
+        return -1;
+    }
+    strcpy(key, value);
+    return 0;
+}
+
+static int
+read_proc_fd_path(int fd, char *out, size_t out_size, int *was_deleted) {
+    if (out == NULL || out_size == 0) {
+        return -1;
+    }
+    char proc_path[64];
+    int written =
+        snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+    if (written <= 0 || (size_t)written >= sizeof(proc_path)) {
+        return -1;
+    }
+    ssize_t length = readlink(proc_path, out, out_size - 1);
+    if (length <= 0) {
+        return -1;
+    }
+    out[length] = '\0';
+    static const char deleted_suffix[] = " (deleted)";
+    size_t suffix_length = sizeof(deleted_suffix) - 1;
+    int deleted = (size_t)length >= suffix_length &&
+                  strcmp(out + length - suffix_length, deleted_suffix) == 0;
+    if (deleted) {
+        out[length - (ssize_t)suffix_length] = '\0';
+    }
+    if (was_deleted != NULL) {
+        *was_deleted = deleted;
+    }
+    return 0;
+}
+
+static int
+resolve_fd_parent_directory(int fd, char *out, size_t out_size) {
+    char target[PATH_MAX];
+    if (read_proc_fd_path(fd, target, sizeof(target), NULL) != 0) {
+        return -1;
+    }
+    char *slash = strrchr(target, '/');
+    if (slash == NULL || slash == target) {
+        return -1;
+    }
+    *slash = '\0';
+    char resolved[PATH_MAX];
+    if (realpath(target, resolved) == NULL) {
+        return -1;
+    }
+    size_t length = strlen(resolved);
+    if (length >= out_size) {
+        return -1;
+    }
+    memcpy(out, resolved, length + 1);
+    return 0;
+}
+
+static int
+flock_exclusive_nonblocking(int fd) {
+    int result;
+    do {
+        result = flock(fd, LOCK_EX | LOCK_NB);
+    } while (result < 0 && errno == EINTR);
+    return result;
+}
+
+static int
+lock_error_is_busy(int error) {
+    return error == EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+           || error == EWOULDBLOCK
+#endif
+        ;
+}
+
+static int
+canonicalize_missing_path(const char *path, char *key, size_t key_size) {
+    char parent[PATH_MAX];
+    const char *base = NULL;
+    if (split_parent_base(path, parent, sizeof(parent), &base) != 0 ||
+        base[0] == '\0') {
+        return -1;
+    }
+    char resolved_parent[PATH_MAX];
+    if (realpath(parent, resolved_parent) == NULL) {
+        return -1;
+    }
+    char resolved[PATH_MAX];
+    int written;
+    if (strcmp(resolved_parent, "/") == 0) {
+        written = snprintf(resolved, sizeof(resolved), "/%s", base);
+    } else {
+        written = snprintf(
+            resolved, sizeof(resolved), "%s/%s", resolved_parent, base);
+    }
+    if (written <= 0 || (size_t)written >= sizeof(resolved)) {
+        return -1;
+    }
+    return copy_lock_key(key, key_size, resolved);
+}
+
+static int
 resolve_config_lock_key(int fd,
                         const char *config_path,
                         char *key,
                         size_t key_size) {
     char resolved[PATH_MAX];
-
-    if (config_path_is_fd_alias(config_path)) {
-        char proc_path[64];
-        snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
-        ssize_t length = readlink(proc_path, resolved, sizeof(resolved) - 1);
-        if (length > 0) {
-            resolved[length] = '\0';
-            char canonical[PATH_MAX];
-            if (realpath(resolved, canonical) != NULL) {
-                if (strlen(canonical) >= key_size) {
-                    return -1;
-                }
-                strcpy(key, canonical);
-                return 0;
-            }
-            if (strlen(resolved) >= key_size) {
-                return -1;
-            }
-            strcpy(key, resolved);
+    int deleted = 0;
+    if (read_proc_fd_path(fd, resolved, sizeof(resolved), &deleted) == 0) {
+        char canonical[PATH_MAX];
+        if (realpath(resolved, canonical) != NULL) {
+            return copy_lock_key(key, key_size, canonical);
+        }
+        if (canonicalize_missing_path(resolved, key, key_size) == 0) {
             return 0;
         }
-        // No usable /proc link; fall back to hashing the given alias path.
-        if (strlen(config_path) >= key_size) {
-            return -1;
+        if (!deleted && config_path_is_fd_alias(config_path)) {
+            return copy_lock_key(key, key_size, resolved);
         }
-        strcpy(key, config_path);
-        return 0;
+    }
+    if (config_path_is_fd_alias(config_path)) {
+        if (canonicalize_missing_path(config_path, key, key_size) == 0) {
+            return 0;
+        }
+        return copy_lock_key(key, key_size, config_path);
     }
 
     if (realpath(config_path, resolved) != NULL) {
-        if (strlen(resolved) >= key_size) {
-            return -1;
-        }
-        strcpy(key, resolved);
+        return copy_lock_key(key, key_size, resolved);
+    }
+    if (canonicalize_missing_path(config_path, key, key_size) == 0) {
         return 0;
     }
+    return copy_lock_key(key, key_size, config_path);
+}
 
-    // If the final component vanished between open and resolution, canonicalize
-    // the parent directory and keep the basename so the lock key remains stable
-    // when the same path is later recreated.
-    char lexical[PATH_MAX];
-    if (strlen(config_path) < sizeof(lexical)) {
-        strcpy(lexical, config_path);
-        char *slash = strrchr(lexical, '/');
-        const char *base = NULL;
-        char parent[PATH_MAX];
-        if (slash == NULL) {
-            strcpy(parent, ".");
-            base = lexical;
-        } else if (slash == lexical) {
-            strcpy(parent, "/");
-            base = slash + 1;
-        } else {
-            *slash = '\0';
-            strcpy(parent, lexical);
-            base = slash + 1;
-        }
-        if (base[0] != '\0') {
-            char resolved_parent[PATH_MAX];
-            if (realpath(parent, resolved_parent) != NULL) {
-                int written;
-                if (strcmp(resolved_parent, "/") == 0) {
-                    written = snprintf(resolved, sizeof(resolved), "/%s", base);
-                } else {
-                    written = snprintf(resolved,
-                                       sizeof(resolved),
-                                       "%s/%s",
-                                       resolved_parent,
-                                       base);
-                }
-                if (written > 0 && (size_t)written < sizeof(resolved)) {
-                    if (strlen(resolved) >= key_size) {
-                        return -1;
-                    }
-                    strcpy(key, resolved);
-                    return 0;
-                }
-            }
-        }
-    }
-
-    char proc_path[64];
-    snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
-    ssize_t length = readlink(proc_path, resolved, sizeof(resolved) - 1);
-    if (length > 0) {
-        resolved[length] = '\0';
-        if (strlen(resolved) >= key_size) {
-            return -1;
-        }
-        strcpy(key, resolved);
-        return 0;
-    }
-
-    if (strlen(config_path) >= key_size) {
-        return -1;
-    }
-    strcpy(key, config_path);
-    return 0;
+static int
+config_lock_dir_is_safe(const struct stat *info) {
+    return S_ISDIR(info->st_mode) && info->st_uid == 0 &&
+           (info->st_mode & S_ISVTX) != 0;
 }
 
 static int
 open_config_lock_directory(char *path_out, size_t path_out_size) {
-    char first[PATH_MAX];
-    char fallback[PATH_MAX];
+    const char *dir = "/run/openmmg";
     uid_t euid = geteuid();
-
-    if (euid == 0) {
-        snprintf(first, sizeof(first), "/run/openmmg");
-    } else {
-        snprintf(first, sizeof(first), "/tmp/openmmg-locks-%u", (unsigned)euid);
-    }
-    snprintf(
-        fallback, sizeof(fallback), "/tmp/openmmg-locks-%u", (unsigned)euid);
-
-    const char *candidates[2] = {first, fallback};
-    int candidate_count = strcmp(first, fallback) == 0 ? 1 : 2;
-    for (int i = 0; i < candidate_count; i++) {
-        const char *dir = candidates[i];
-        struct stat info;
-        if (lstat(dir, &info) != 0) {
-            if (errno != ENOENT) {
-                if (i + 1 < candidate_count &&
-                    (errno == EACCES || errno == EROFS || errno == EPERM)) {
-                    continue;
-                }
-                flog(
-                    NULL,
-                    "unable to inspect configuration lock directory '%s': %s\n",
-                    dir,
-                    strerror(errno));
-                return -1;
-            }
-            if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
-                if (i + 1 < candidate_count &&
-                    (errno == EACCES || errno == EROFS || errno == EPERM ||
-                     errno == ENOENT)) {
-                    continue;
-                }
+    struct stat info;
+    if (lstat(dir, &info) != 0) {
+        if (errno != ENOENT) {
+            if (euid == 0) {
                 flog(NULL,
-                     "unable to create configuration lock directory '%s': %s\n",
+                     "unable to inspect configuration lock directory '%s': "
+                     "%s\n",
                      dir,
                      strerror(errno));
-                return -1;
             }
-            if (lstat(dir, &info) != 0) {
-                flog(
-                    NULL,
-                    "unable to inspect configuration lock directory '%s': %s\n",
-                    dir,
-                    strerror(errno));
-                return -1;
-            }
-        }
-        if (!S_ISDIR(info.st_mode) || info.st_uid != euid ||
-            (info.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
-            flog(NULL,
-                 "refusing unsafe configuration lock directory '%s'\n",
-                 dir);
             return -1;
         }
-        int fd;
-        do {
-            fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        } while (fd < 0 && errno == EINTR);
-        if (fd < 0) {
-            if (i + 1 < candidate_count &&
-                (errno == EACCES || errno == EROFS || errno == EPERM)) {
-                continue;
-            }
+        if (euid != 0) {
+            return -1;
+        }
+        if (mkdir(dir, 01777) != 0 && errno != EEXIST) {
             flog(NULL,
-                 "unable to open configuration lock directory '%s': %s\n",
+                 "unable to create configuration lock directory '%s': %s\n",
                  dir,
                  strerror(errno));
             return -1;
         }
-        struct stat fd_info;
-        if (fstat(fd, &fd_info) != 0 || !S_ISDIR(fd_info.st_mode) ||
-            fd_info.st_uid != euid ||
-            (fd_info.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
-            close(fd);
+        if (chmod(dir, 01777) != 0 || lstat(dir, &info) != 0) {
+            flog(NULL,
+                 "unable to secure configuration lock directory '%s': %s\n",
+                 dir,
+                 strerror(errno));
+            return -1;
+        }
+    }
+    if (!config_lock_dir_is_safe(&info)) {
+        if (euid == 0) {
+            flog(NULL,
+                 "refusing unsafe configuration lock directory '%s'\n",
+                 dir);
+        }
+        return -1;
+    }
+    int fd =
+        open_retry(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0) {
+        if (euid == 0) {
+            flog(NULL,
+                 "unable to open configuration lock directory '%s': %s\n",
+                 dir,
+                 strerror(errno));
+        }
+        return -1;
+    }
+    struct stat fd_info;
+    if (fstat(fd, &fd_info) != 0 || !config_lock_dir_is_safe(&fd_info)) {
+        close(fd);
+        if (euid == 0) {
             flog(NULL,
                  "configuration lock directory '%s' changed unexpectedly\n",
                  dir);
-            return -1;
         }
-        if (strlen(dir) >= path_out_size) {
-            close(fd);
-            flog(NULL, "configuration lock directory path is too long\n");
-            return -1;
-        }
-        strcpy(path_out, dir);
-        return fd;
+        return -1;
     }
-    return -1;
+    if (euid == 0 && (fd_info.st_mode & 0777) != 0777 &&
+        fchmod(fd, 01777) != 0) {
+        int saved_errno = errno;
+        close(fd);
+        flog(NULL,
+             "unable to secure configuration lock directory '%s': %s\n",
+             dir,
+             strerror(saved_errno));
+        return -1;
+    }
+    if (strlen(dir) >= path_out_size) {
+        close(fd);
+        return -1;
+    }
+    strcpy(path_out, dir);
+    return fd;
+}
+
+static int
+config_lock_fd_is_valid(int fd, uid_t euid, struct stat *info) {
+    if (fstat(fd, info) != 0 || !S_ISREG(info->st_mode) ||
+        info->st_nlink != 1) {
+        return 0;
+    }
+    return info->st_uid == 0 || info->st_uid == euid;
 }
 
 static int
 acquire_config_lock_fd(int config_fd, const char *config_path) {
-    struct stat info;
-
-    if (config_lock_fd >= 0) {
+    if (config_lock_fd >= 0 || config_inode_lock_fd >= 0) {
         return 0;
     }
-
-    if (fstat(config_fd, &info) != 0) {
-        flog(NULL,
-             "unable to inspect configuration '%s': %s\n",
-             config_path,
-             strerror(errno));
+    // Lock the opened config inode itself. This is cross-UID, cannot be
+    // unlinked or squatted through /tmp, and remains held while the file is
+    // parsed from a duplicate descriptor.
+    int inode_result = flock_exclusive_nonblocking(config_fd);
+    if (inode_result != 0) {
+        int saved_errno = errno;
+        if (lock_error_is_busy(saved_errno)) {
+            flog(NULL, "another instance is using this configuration\n");
+        } else {
+            flog(NULL,
+                 "unable to lock configuration '%s': %s\n",
+                 config_path,
+                 strerror(saved_errno));
+        }
         return -1;
     }
-    if (!S_ISREG(info.st_mode)) {
-        flog(NULL,
-             "warning: configuration '%s' is not a regular file; skipping "
-             "single-instance lock\n",
-             config_path);
-        return 0;
-    }
+    config_inode_lock_fd = config_fd;
+
+    uid_t euid = geteuid();
+    int is_root = euid == 0;
 
     char key[PATH_MAX];
     if (resolve_config_lock_key(config_fd, config_path, key, sizeof(key)) !=
@@ -664,7 +727,12 @@ acquire_config_lock_fd(int config_fd, const char *config_path) {
     char lock_dir[PATH_MAX];
     int dir_fd = open_config_lock_directory(lock_dir, sizeof(lock_dir));
     if (dir_fd < 0) {
-        return -1;
+        if (is_root) {
+            return -1;
+        }
+        // Unprivileged callers may not have a shared /run namespace; the
+        // inode lock above still serializes access to the same config file.
+        return 0;
     }
 
     char hash[33];
@@ -672,62 +740,90 @@ acquire_config_lock_fd(int config_fd, const char *config_path) {
     char lock_name[64];
     snprintf(lock_name, sizeof(lock_name), "config-%s.lock", hash);
 
-    int lock_fd;
-    do {
-        lock_fd = openat(
-            dir_fd, lock_name, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
-    } while (lock_fd < 0 && errno == EINTR);
-    if (lock_fd < 0) {
-        int saved_errno = errno;
-        close(dir_fd);
-        flog(NULL,
-             "unable to open configuration lock file in '%s': %s\n",
-             lock_dir,
-             strerror(saved_errno));
-        return -1;
+    int lock_fd = -1;
+    int locked = 0;
+    if (is_root) {
+        for (int attempt = 0; attempt < 2 && !locked; attempt++) {
+            lock_fd = openat_retry(dir_fd,
+                                   lock_name,
+                                   O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
+                                   0644);
+            if (lock_fd < 0) {
+                break;
+            }
+            struct stat lock_info;
+            if (!config_lock_fd_is_valid(lock_fd, euid, &lock_info)) {
+                close(lock_fd);
+                lock_fd = -1;
+                if (unlinkat(dir_fd, lock_name, 0) != 0 && errno != ENOENT) {
+                    break;
+                }
+                continue;
+            }
+            if ((lock_info.st_mode & 0777) != 0644 &&
+                fchmod(lock_fd, 0644) != 0) {
+                int saved_errno = errno;
+                close(lock_fd);
+                lock_fd = -1;
+                flog(NULL,
+                     "unable to secure configuration lock file in '%s': %s\n",
+                     lock_dir,
+                     strerror(saved_errno));
+                break;
+            }
+            int lock_result = flock_exclusive_nonblocking(lock_fd);
+            if (lock_result != 0) {
+                int saved_errno = errno;
+                close(lock_fd);
+                lock_fd = -1;
+                close(dir_fd);
+                if (lock_error_is_busy(saved_errno)) {
+                    flog(NULL,
+                         "another instance is using this configuration\n");
+                } else {
+                    flog(NULL,
+                         "unable to lock configuration in '%s': %s\n",
+                         lock_dir,
+                         strerror(saved_errno));
+                }
+                return -1;
+            }
+            locked = 1;
+        }
+    } else {
+        lock_fd = openat_retry(
+            dir_fd, lock_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (lock_fd < 0 && errno == ENOENT) {
+            lock_fd = openat_retry(dir_fd,
+                                   lock_name,
+                                   O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC,
+                                   0600);
+        }
+        if (lock_fd >= 0) {
+            struct stat lock_info;
+            if (!config_lock_fd_is_valid(lock_fd, euid, &lock_info)) {
+                close(lock_fd);
+                lock_fd = -1;
+            } else {
+                int lock_result = flock_exclusive_nonblocking(lock_fd);
+                if (lock_result != 0) {
+                    int saved_errno = errno;
+                    close(lock_fd);
+                    lock_fd = -1;
+                    if (lock_error_is_busy(saved_errno)) {
+                        close(dir_fd);
+                        flog(NULL,
+                             "another instance is using this configuration\n");
+                        return -1;
+                    }
+                } else {
+                    locked = 1;
+                }
+            }
+        }
     }
     close(dir_fd);
-
-    struct stat lock_info;
-    if (fstat(lock_fd, &lock_info) != 0 || !S_ISREG(lock_info.st_mode) ||
-        lock_info.st_nlink != 1 || lock_info.st_uid != geteuid()) {
-        close(lock_fd);
-        flog(NULL, "refusing unsafe configuration lock file for '%s'\n", key);
-        return -1;
-    }
-    if ((lock_info.st_mode & 0077) != 0 && fchmod(lock_fd, 0600) != 0) {
-        int saved_errno = errno;
-        close(lock_fd);
-        flog(NULL,
-             "unable to secure configuration lock file for '%s': %s\n",
-             key,
-             strerror(saved_errno));
-        return -1;
-    }
-
-    int lock_result;
-    do {
-        lock_result = flock(lock_fd, LOCK_EX | LOCK_NB);
-    } while (lock_result < 0 && errno == EINTR);
-    if (lock_result != 0) {
-        int saved_errno = errno;
-        close(lock_fd);
-        if (saved_errno == EAGAIN
-#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
-            || saved_errno == EWOULDBLOCK
-#endif
-        ) {
-            flog(NULL, "another instance is using this configuration\n");
-        } else {
-            flog(NULL,
-                 "unable to lock configuration '%s': %s\n",
-                 config_path,
-                 strerror(saved_errno));
-        }
-        return -1;
-    }
-
-    if (lock_fd <= STDERR_FILENO) {
+    if (locked) {
         int moved = move_fd_above_stderr(lock_fd);
         if (moved < 0) {
             int saved_errno = errno;
@@ -737,11 +833,28 @@ acquire_config_lock_fd(int config_fd, const char *config_path) {
                  strerror(saved_errno));
             return -1;
         }
-        lock_fd = moved;
+        config_lock_fd = moved;
+    } else if (is_root) {
+        flog(NULL,
+             "unable to acquire configuration lock file in '%s'\n",
+             lock_dir);
+        return -1;
     }
-
-    config_lock_fd = lock_fd;
     return 0;
+}
+
+static int
+config_parent_directory_is_trusted(int fd) {
+    char resolved[PATH_MAX];
+    if (resolve_fd_parent_directory(fd, resolved, sizeof(resolved)) != 0) {
+        return 0;
+    }
+    struct stat info;
+    if (stat(resolved, &info) != 0 || !S_ISDIR(info.st_mode) ||
+        info.st_uid != 0 || (info.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return 0;
+    }
+    return 1;
 }
 
 static int
@@ -749,8 +862,11 @@ load_config_from_path(const char *path, config_t *config) {
     int fd;
     do {
         fd = open(path, O_RDONLY | O_CLOEXEC);
-    } while (fd < 0 && errno == EINTR);
+    } while (fd < 0 && errno == EINTR && run);
     if (fd < 0) {
+        if (!run) {
+            return CONFIG_PARSER_ERROR_FILE_NOT_FOUND;
+        }
         if (errno == ENOENT || errno == ENOTDIR) {
             return CONFIG_PARSER_ERROR_FILE_NOT_FOUND;
         }
@@ -761,48 +877,110 @@ load_config_from_path(const char *path, config_t *config) {
         return CONFIG_PARSER_ERROR;
     }
 
+    int parse_fd = -1;
+#define RELEASE_CONFIG_FDS()                                                   \
+    do {                                                                       \
+        if (parse_fd >= 0 && parse_fd != fd) {                                 \
+            close(parse_fd);                                                   \
+        }                                                                      \
+        if (config_inode_lock_fd == fd) {                                      \
+            config_inode_lock_fd = -1;                                         \
+        }                                                                      \
+        close(fd);                                                             \
+    } while (0)
+#define FAIL_CONFIG_LOAD(error_code, format, ...)                              \
+    do {                                                                       \
+        RELEASE_CONFIG_FDS();                                                  \
+        flog(NULL, format, __VA_ARGS__);                                       \
+        return error_code;                                                     \
+    } while (0)
+
     struct stat info;
     if (fstat(fd, &info) != 0) {
         int saved_errno = errno;
-        close(fd);
-        flog(NULL,
-             "unable to inspect config file '%s': %s\n",
-             path,
-             strerror(saved_errno));
+        FAIL_CONFIG_LOAD(CONFIG_PARSER_ERROR,
+                         "unable to inspect config file '%s': %s\n",
+                         path,
+                         strerror(saved_errno));
+    }
+    int is_regular = S_ISREG(info.st_mode);
+    if (geteuid() == 0) {
+        if (!is_regular && !config_path_is_fd_alias(path)) {
+            RELEASE_CONFIG_FDS();
+            flog(NULL,
+                 "refusing configuration '%s': regular file required when "
+                 "running as root\n",
+                 path);
+            return CONFIG_PARSER_ERROR;
+        }
+        if (is_regular &&
+            (info.st_uid != 0 || (info.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
+             !config_parent_directory_is_trusted(fd))) {
+            RELEASE_CONFIG_FDS();
+            flog(NULL,
+                 "refusing configuration '%s': root-owned file in a trusted "
+                 "root-owned directory without group/world write access is "
+                 "required when running as root\n",
+                 path);
+            return CONFIG_PARSER_ERROR;
+        }
+    }
+
+    if (is_regular && acquire_config_lock_fd(fd, path) != 0) {
+        RELEASE_CONFIG_FDS();
         return CONFIG_PARSER_ERROR;
     }
-    if (S_ISREG(info.st_mode) && acquire_config_lock_fd(fd, path) != 0) {
-        close(fd);
-        return CONFIG_PARSER_ERROR;
-    }
-    if (!S_ISREG(info.st_mode)) {
+    if (!is_regular) {
         flog(NULL,
              "warning: configuration '%s' is not a regular file; skipping "
              "single-instance lock\n",
              path);
     }
 
-    if (S_ISREG(info.st_mode) && lseek(fd, 0, SEEK_SET) < 0) {
-        int saved_errno = errno;
-        close(fd);
-        flog(NULL,
-             "unable to seek config file '%s': %s\n",
-             path,
-             strerror(saved_errno));
-        return CONFIG_PARSER_ERROR;
+    parse_fd = fd;
+    if (is_regular) {
+        parse_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (parse_fd < 0) {
+            int saved_errno = errno;
+            FAIL_CONFIG_LOAD(CONFIG_PARSER_ERROR,
+                             "unable to duplicate config descriptor '%s': %s\n",
+                             path,
+                             strerror(saved_errno));
+        }
     }
-    FILE *file = fdopen(fd, "r");
+    if (is_regular && lseek(parse_fd, 0, SEEK_SET) < 0) {
+        int saved_errno = errno;
+        FAIL_CONFIG_LOAD(CONFIG_PARSER_ERROR,
+                         "unable to seek config file '%s': %s\n",
+                         path,
+                         strerror(saved_errno));
+    }
+    FILE *file = fdopen(parse_fd, "r");
     if (file == NULL) {
         int saved_errno = errno;
-        close(fd);
-        flog(NULL,
-             "unable to read config file '%s': %s\n",
-             path,
-             strerror(saved_errno));
-        return CONFIG_PARSER_ERROR;
+        FAIL_CONFIG_LOAD(CONFIG_PARSER_ERROR,
+                         "unable to read config file '%s': %s\n",
+                         path,
+                         strerror(saved_errno));
     }
+#undef FAIL_CONFIG_LOAD
+#undef RELEASE_CONFIG_FDS
+
     int parse_result = config_parse_file(file, config);
+    if (parse_result == 0) {
+        char resolved_dir[PATH_MAX];
+        if (resolve_fd_parent_directory(
+                fd, resolved_dir, sizeof(resolved_dir)) == 0) {
+            memcpy(loaded_config_directory,
+                   resolved_dir,
+                   strlen(resolved_dir) + 1);
+        }
+    }
     fclose(file);
+    if (parse_result != 0 && config_inode_lock_fd >= 0) {
+        close(config_inode_lock_fd);
+        config_inode_lock_fd = -1;
+    }
     return parse_result;
 }
 
@@ -924,6 +1102,17 @@ drop_privileges(const privilege_target_t *target) {
              strerror(errno));
         return -1;
     }
+
+    // Linux resets PR_SET_DUMPABLE on uid/gid transitions. Reapply it
+    // immediately so there is no window where config secrets are ptraceable.
+#if defined(__linux__) && defined(PR_SET_DUMPABLE)
+    if (prctl(PR_SET_DUMPABLE, 0) != 0) {
+        flog(NULL,
+             "warning: unable to disable process dumpability after "
+             "privilege drop: %s\n",
+             strerror(errno));
+    }
+#endif
 
     if ((target->drop_user &&
          (getuid() != target->uid || geteuid() != target->uid)) ||
@@ -1148,14 +1337,15 @@ parse_proc_fd_name(const char *name) {
 }
 
 static void
-close_inherited_fds(int keep_fd1, int keep_fd2) {
+close_inherited_fds(int keep_fd1, int keep_fd2, int keep_fd3) {
     DIR *dir = opendir("/proc/self/fd");
     if (dir != NULL) {
         int dir_fd = dirfd(dir);
         struct dirent *entry;
         while ((entry = readdir(dir)) != NULL) {
             int fd = parse_proc_fd_name(entry->d_name);
-            if (fd < 3 || fd == dir_fd || fd == keep_fd1 || fd == keep_fd2) {
+            if (fd < 3 || fd == dir_fd || fd == keep_fd1 || fd == keep_fd2 ||
+                fd == keep_fd3) {
                 continue;
             }
             while (close(fd) < 0 && errno == EINTR) {
@@ -1166,14 +1356,22 @@ close_inherited_fds(int keep_fd1, int keep_fd2) {
     }
 
     long max_fd = sysconf(_SC_OPEN_MAX);
-    if (max_fd < 0 || max_fd > 65536) {
-        max_fd = 65536;
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) == 0 &&
+        limit.rlim_cur != RLIM_INFINITY &&
+        (max_fd < 0 || (unsigned long long)max_fd < limit.rlim_cur)) {
+        max_fd =
+            limit.rlim_cur > (rlim_t)1048576 ? 1048576 : (long)limit.rlim_cur;
     }
-    for (int fd = 3; fd < (int)max_fd; fd++) {
-        if (fd == keep_fd1 || fd == keep_fd2) {
+    if (max_fd < 0 || max_fd > 1048576) {
+        max_fd = 1048576;
+    }
+    for (long fd = 3; fd < max_fd; fd++) {
+        if ((int)fd == keep_fd1 || (int)fd == keep_fd2 || (int)fd == keep_fd3) {
             continue;
         }
-        close(fd);
+        while (close((int)fd) < 0 && errno == EINTR) {
+        }
     }
 }
 
@@ -1200,6 +1398,91 @@ log_security_warnings(const config_t *config) {
 }
 
 static int
+open_pidfile_secure(void) {
+    char dir[PATH_MAX];
+    const char *base = NULL;
+    if (split_parent_base(pidfile_path, dir, sizeof(dir), &base) != 0 ||
+        strcmp(dir, "/") == 0 || base[0] == '\0' || strcmp(base, ".") == 0 ||
+        strcmp(base, "..") == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    char resolved[PATH_MAX];
+    if (realpath(dir, resolved) == NULL) {
+        return -1;
+    }
+    int dir_fd = open_retry(
+        resolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (dir_fd < 0) {
+        return -1;
+    }
+    struct stat info;
+    uid_t euid = geteuid();
+    if (fstat(dir_fd, &info) != 0 || !S_ISDIR(info.st_mode) ||
+        info.st_uid != euid || (info.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        close(dir_fd);
+        errno = EPERM;
+        return -1;
+    }
+    int fd = openat_retry(
+        dir_fd, base, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int open_errno = errno;
+    close(dir_fd);
+    if (fd < 0) {
+        errno = open_errno;
+    }
+    return fd;
+}
+
+static int
+prepare_daemon_status_pipe(int status_pipe[2]) {
+    int read_fd = move_fd_above_stderr(status_pipe[0]);
+    if (read_fd < 0) {
+        flog(NULL,
+             "unable to configure daemon startup pipe: %s\n",
+             strerror(errno));
+        goto fail;
+    }
+    status_pipe[0] = read_fd;
+    int write_fd = move_fd_above_stderr(status_pipe[1]);
+    if (write_fd < 0) {
+        flog(NULL,
+             "unable to configure daemon startup pipe: %s\n",
+             strerror(errno));
+        goto fail;
+    }
+    status_pipe[1] = write_fd;
+
+    if (fcntl(status_pipe[0], F_SETFD, FD_CLOEXEC) == -1 ||
+        fcntl(status_pipe[1], F_SETFD, FD_CLOEXEC) == -1) {
+        flog(NULL,
+             "unable to configure daemon startup pipe: %s\n",
+             strerror(errno));
+        goto fail;
+    }
+    return 0;
+
+fail:
+    close(status_pipe[0]);
+    close(status_pipe[1]);
+    return -1;
+}
+
+static void
+daemon_fail_and_exit(int status_fd, int fd, int unlink_locked_file) {
+    if (unlink_locked_file && fd >= 0) {
+        unlink_locked_pidfile_fd(fd);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    unlink_pidfile();
+    notify_daemon_parent(status_fd, 1);
+    exit(EXIT_FAILURE);
+}
+
+static int
 daemonize(void) {
     int status_pipe[2];
     if (pipe(status_pipe) != 0) {
@@ -1209,34 +1492,7 @@ daemonize(void) {
         return -1;
     }
 
-    int read_fd = move_fd_above_stderr(status_pipe[0]);
-    if (read_fd < 0) {
-        flog(NULL,
-             "unable to configure daemon startup pipe: %s\n",
-             strerror(errno));
-        close(status_pipe[0]);
-        close(status_pipe[1]);
-        return -1;
-    }
-    status_pipe[0] = read_fd;
-    int write_fd = move_fd_above_stderr(status_pipe[1]);
-    if (write_fd < 0) {
-        flog(NULL,
-             "unable to configure daemon startup pipe: %s\n",
-             strerror(errno));
-        close(status_pipe[0]);
-        close(status_pipe[1]);
-        return -1;
-    }
-    status_pipe[1] = write_fd;
-
-    if (fcntl(status_pipe[0], F_SETFD, FD_CLOEXEC) == -1 ||
-        fcntl(status_pipe[1], F_SETFD, FD_CLOEXEC) == -1) {
-        flog(NULL,
-             "unable to configure daemon startup pipe: %s\n",
-             strerror(errno));
-        close(status_pipe[0]);
-        close(status_pipe[1]);
+    if (prepare_daemon_status_pipe(status_pipe) != 0) {
         return -1;
     }
 
@@ -1264,32 +1520,34 @@ daemonize(void) {
     // child process
     close(status_pipe[0]);
     int status_fd = status_pipe[1];
-    close_inherited_fds(config_lock_fd, status_fd);
+    close_inherited_fds(config_lock_fd, config_inode_lock_fd, status_fd);
 
     if (ensure_standard_fds_open() != 0) {
         flog(NULL,
              "unable to prepare standard file descriptors: %s\n",
              strerror(errno));
-        notify_daemon_parent(status_fd, 1);
-        exit(EXIT_FAILURE);
+        daemon_fail_and_exit(status_fd, -1, 0);
     }
 
     // change the file mode mask
     umask(077);
 
-    int fd =
-        open(pidfile_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd = open_pidfile_secure();
     if (fd < 0) {
         flog(NULL, "unable to open PID file\n");
-        notify_daemon_parent(status_fd, 1);
-        exit(EXIT_FAILURE);
+        daemon_fail_and_exit(status_fd, -1, 0);
     }
 
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    if (flock_exclusive_nonblocking(fd) != 0) {
         flog(NULL, "process already running\n");
-        close(fd);
-        notify_daemon_parent(status_fd, 1);
-        exit(EXIT_FAILURE);
+        daemon_fail_and_exit(status_fd, fd, 0);
+    }
+
+    struct stat pid_info;
+    if (fstat(fd, &pid_info) != 0 || !S_ISREG(pid_info.st_mode) ||
+        pid_info.st_nlink != 1 || pid_info.st_uid != geteuid()) {
+        flog(NULL, "refusing unsafe PID file '%s'\n", pidfile_path);
+        daemon_fail_and_exit(status_fd, fd, 0);
     }
 
     char pidbuf[16] = {0};
@@ -1298,20 +1556,14 @@ daemonize(void) {
         snprintf(pidbuf, sizeof(pidbuf), "%d", getpid()) < 0 ||
         write(fd, pidbuf, strlen(pidbuf)) != (ssize_t)strlen(pidbuf)) {
         flog(NULL, "unable to write PID file\n");
-        unlink_locked_pidfile_fd(fd);
-        close(fd);
-        notify_daemon_parent(status_fd, 1);
-        exit(EXIT_FAILURE);
+        daemon_fail_and_exit(status_fd, fd, 1);
     }
 
     daemon_pidfile_fd = fd;
-    daemon_pidfile_active = 1;
 
     if (set_logfile(logfile_path) != 0) {
         flog(NULL, "unable to open log file '%s'\n", logfile_path);
-        unlink_pidfile();
-        notify_daemon_parent(status_fd, 1);
-        exit(EXIT_FAILURE);
+        daemon_fail_and_exit(status_fd, -1, 0);
     }
 
     disable_core_dumps_and_dumpability();
@@ -1319,26 +1571,20 @@ daemonize(void) {
     // create a new SID for the child process
     if (setsid() < 0) {
         flog(NULL, "unable to create new SID for child process\n");
-        unlink_pidfile();
-        notify_daemon_parent(status_fd, 1);
-        exit(EXIT_FAILURE);
+        daemon_fail_and_exit(status_fd, -1, 0);
     }
 
     // change the current working directory
     if ((chdir("/")) < 0) {
         flog(NULL, "unable to change working directory to '/'\n");
-        unlink_pidfile();
-        notify_daemon_parent(status_fd, 1);
-        exit(EXIT_FAILURE);
+        daemon_fail_and_exit(status_fd, -1, 0);
     }
 
     if (redirect_standard_fds_to_devnull() != 0) {
         flog(NULL,
              "unable to redirect standard file descriptors: %s\n",
              strerror(errno));
-        unlink_pidfile();
-        notify_daemon_parent(status_fd, 1);
-        exit(EXIT_FAILURE);
+        daemon_fail_and_exit(status_fd, -1, 0);
     }
 
     daemon_status_fd = status_fd;
@@ -1367,9 +1613,130 @@ wait_for_active_requests(void) {
     return -1;
 }
 
+static void
+teardown_config_state(config_t *config) {
+    automation_shutdown();
+    filter_free(&config->head);
+    serial_gateway_free(&config->serial_head);
+}
+
+static int
+finish_startup(config_t *config, int status) {
+    notify_daemon_status(1);
+    unlink_pidfile();
+    teardown_config_state(config);
+    close_logfile();
+    return status;
+}
+
+static void
+generate_client_id(config_t *config) {
+    snprintf(config->client_id,
+             sizeof(config->client_id),
+             "openmmg_client_%ld",
+             (long)getpid());
+}
+
+static int
+mqtt_connect_retry(struct mosquitto *mosq,
+                   const config_t *config,
+                   int reconnect) {
+    for (;;) {
+        if (!run) {
+            return MOSQ_ERR_SUCCESS;
+        }
+        errno = 0;
+        int result =
+            reconnect
+                ? mosquitto_reconnect(mosq)
+                : mosquitto_connect(
+                      mosq, config->host, config->port, config->keepalive);
+        int connect_errno = errno;
+        if (result == MOSQ_ERR_ERRNO && connect_errno == EINTR) {
+            process_log_reopen_request();
+            continue;
+        }
+        return result;
+    }
+}
+
+static int
+configure_mqtt_client(struct mosquitto *mosq, config_t *config) {
+    int rc = mosquitto_threaded_set(mosq, 1); // Enable threading
+    if (rc != MOSQ_ERR_SUCCESS) {
+        flog(NULL, "Unable to enable MQTT threading\n");
+        return rc;
+    }
+
+    mosquitto_connect_callback_set(mosq, mqtt_connect_callback);
+    mosquitto_disconnect_callback_set(mosq, mqtt_disconnect_callback);
+    mosquitto_subscribe_callback_set(mosq, mqtt_subscribe_callback);
+    mosquitto_message_callback_set(mosq, mqtt_message_callback);
+    if (mqtt_register_publish_callbacks(mosq, config->mqtt_protocol_version) !=
+        0) {
+        flog(NULL, "Unable to register MQTT publish callbacks\n");
+        return MOSQ_ERR_INVAL;
+    }
+
+    // A username may be used with or without a password.
+    if (config->username[0] != '\0') {
+        const char *password =
+            config->password[0] != '\0' ? config->password : NULL;
+        rc = mosquitto_username_pw_set(mosq, config->username, password);
+        if (rc != MOSQ_ERR_SUCCESS) {
+            flog(NULL, "Unable to set username and password\n");
+            return rc;
+        }
+    }
+
+    // Set TLS options if not null in config. validate_config() guarantees
+    // cert and key are either both absent or both present.
+    if (strlen(config->ca_cert_path) > 0) {
+        char *ca_cert = config->ca_cert_path;
+        char *cert = config->cert_path[0] != '\0' ? config->cert_path : NULL;
+        char *key = config->key_path[0] != '\0' ? config->key_path : NULL;
+
+        rc = mosquitto_tls_set(mosq, ca_cert, NULL, cert, key, NULL);
+        if (rc != MOSQ_ERR_SUCCESS) {
+            flog(NULL, "Unable to set TLS options\n");
+            return rc;
+        }
+
+        // verify_ca_cert=true verifies the certificate chain and hostname.
+        // Setting it to false disables both checks consistently.
+        int cert_reqs = config->verify_ca_cert ? 1 : 0;
+        const char *tls_version =
+            strlen(config->tls_version) > 0 ? config->tls_version : NULL;
+        rc = mosquitto_tls_opts_set(mosq, cert_reqs, tls_version, NULL);
+        if (rc != MOSQ_ERR_SUCCESS) {
+            flog(NULL, "Unable to set TLS options\n");
+            return rc;
+        }
+
+        rc = mosquitto_tls_insecure_set(mosq, !config->verify_ca_cert);
+        if (rc != MOSQ_ERR_SUCCESS) {
+            flog(NULL, "Unable to set TLS certificate verification\n");
+            return rc;
+        }
+    }
+
+    rc = mosquitto_opts_set(
+        mosq, MOSQ_OPT_PROTOCOL_VERSION, &config->mqtt_protocol_version);
+    if (rc != MOSQ_ERR_SUCCESS) {
+        flog(NULL, "Unable to set MQTT protocol version\n");
+        return rc;
+    }
+    return MOSQ_ERR_SUCCESS;
+}
+
 int
 main(int argc, char *argv[]) {
     logfile = stderr;
+    // Never let config, socket, or serial-device descriptors occupy a closed
+    // standard stream slot before logging is initialized.
+    if (ensure_standard_fds_open() != 0) {
+        return EXIT_FAILURE;
+    }
     // Protect secrets in the configuration and daemon parent as early as
     // possible; foreground behavior follows the same hardening.
     disable_core_dumps_and_dumpability();
@@ -1377,7 +1744,6 @@ main(int argc, char *argv[]) {
     config_t config;
     memset(&config, 0, sizeof(config_t));
     privilege_target_t privilege_target;
-    memset(&privilege_target, 0, sizeof(privilege_target));
 
     int rc = 0;
     int mqtt_initialized = 0;
@@ -1391,7 +1757,6 @@ main(int argc, char *argv[]) {
     // Parse command line arguments
     // -c <configfile> [-d] [-v] [-h]
     char *configfile = NULL;
-    int debug = 0;
     int verbose = 0;
     int daemon = 0;
     int generated_client_id = 0;
@@ -1407,7 +1772,7 @@ main(int argc, char *argv[]) {
             daemon = true;
             break;
         case 'd':
-            debug = 1;
+            // Accepted for CLI compatibility; debug output is build-time.
             break;
         case 'v':
             verbose = 1;
@@ -1424,7 +1789,6 @@ main(int argc, char *argv[]) {
         usage(stderr);
         return 1;
     }
-    (void)debug;
 
     // Default values for config
     config.mqtt_protocol_version = MQTT_PROTOCOL_V311;
@@ -1451,6 +1815,9 @@ main(int argc, char *argv[]) {
         int i = 0;
         while (config_files[i] != NULL) {
             int parse_result = load_config_from_path(config_files[i], &config);
+            if (!run) {
+                goto early_shutdown;
+            }
             if (parse_result == 0) {
                 selected_config = config_files[i];
                 break;
@@ -1458,42 +1825,42 @@ main(int argc, char *argv[]) {
             if (parse_result != CONFIG_PARSER_ERROR_FILE_NOT_FOUND) {
                 flog(
                     NULL, "unable to load config file '%s'\n", config_files[i]);
-                exit(EXIT_FAILURE);
+                goto startup_failure;
             }
             i++;
         }
 
         if (selected_config == NULL) {
             flog(NULL, "unable to load config file\n");
-            exit(EXIT_FAILURE);
+            goto startup_failure;
         }
     } else {
         if (load_config_from_path(configfile, &config) != 0) {
+            if (!run) {
+                goto early_shutdown;
+            }
             flog(NULL, "unable to load config file\n");
-            exit(EXIT_FAILURE);
+            goto startup_failure;
         }
         selected_config = configfile;
     }
 
     if (config.client_id[0] == '\0') {
         generated_client_id = 1;
-        snprintf(config.client_id,
-                 sizeof(config.client_id),
-                 "openmmg_client_%ld",
-                 (long)getpid());
+        generate_client_id(&config);
     }
 
     // validate config
     err = validate_config(&config);
     if (err != 0) {
         flog(NULL, "invalid format of config file (%d)\n", err);
-        exit(EXIT_FAILURE);
+        goto startup_failure;
     }
     if (resolve_config_relative_paths(selected_config, &config) != 0) {
-        exit(EXIT_FAILURE);
+        goto startup_failure;
     }
     if (resolve_privilege_target(&config, &privilege_target) != 0) {
-        exit(EXIT_FAILURE);
+        goto startup_failure;
     }
     if (!run) {
         goto early_shutdown;
@@ -1503,13 +1870,10 @@ main(int argc, char *argv[]) {
     if (daemon) {
         if (daemonize() != 0) {
             flog(NULL, "unable to start as daemon\n");
-            exit(EXIT_FAILURE);
+            goto startup_failure;
         }
         if (generated_client_id) {
-            snprintf(config.client_id,
-                     sizeof(config.client_id),
-                     "openmmg_client_%ld",
-                     (long)getpid());
+            generate_client_id(&config);
         }
         adjust_daemon_logfile_ownership(&privilege_target);
     }
@@ -1568,186 +1932,101 @@ main(int argc, char *argv[]) {
 
     // Create a new mosquitto client instance
     mosq = mosquitto_new(config.client_id, config.clean_session != 0, &config);
-    if (mosq) {
-        rc = mosquitto_threaded_set(mosq, 1); // Enable threading
-        if (rc != MOSQ_ERR_SUCCESS) {
-            flog(NULL, "Unable to enable MQTT threading\n");
-            goto terminate;
-        }
+    if (mosq == NULL) {
+        rc = MOSQ_ERR_NOMEM;
+        flog(NULL, "Unable to create MQTT client: out of memory\n");
+        goto shutdown;
+    }
+    mqtt_client_reset_connection_state();
+    rc = configure_mqtt_client(mosq, &config);
+    if (rc != MOSQ_ERR_SUCCESS) {
+        goto shutdown;
+    }
+    if (!run) {
+        rc = MOSQ_ERR_SUCCESS;
+        goto shutdown;
+    }
+    // Local setup is complete; do not make the daemon parent wait for a
+    // blocking broker connect attempt.
+    notify_daemon_status(0);
 
-        // Set callbacks
-        mosquitto_connect_callback_set(mosq, mqtt_connect_callback);
-        mosquitto_subscribe_callback_set(mosq, mqtt_subscribe_callback);
-        mosquitto_message_callback_set(mosq, mqtt_message_callback);
-        if (mqtt_register_publish_callbacks(
-                mosq, config.mqtt_protocol_version) != 0) {
-            flog(NULL, "Unable to register MQTT publish callbacks\n");
-            goto terminate;
-        }
+    // connect_async belongs to the mosquitto_loop_start() API; this daemon
+    // drives mosquitto_loop() manually, so use the blocking connect call
+    // (which also tries all resolved broker addresses). Retry immediately
+    // when SIGHUP/SIGTERM interrupts connect with EINTR.
+    rc = mqtt_connect_retry(mosq, &config, 0);
+    if (!run) {
+        rc = MOSQ_ERR_SUCCESS;
+        goto shutdown;
+    }
+    if (rc != MOSQ_ERR_SUCCESS) {
+        flog(NULL,
+             "Unable to connect to MQTT broker: %s\n",
+             mosquitto_strerror(rc));
+    }
 
-        // A username may be used with or without a password.
-        if (config.username[0] != '\0') {
-            const char *password =
-                config.password[0] != '\0' ? config.password : NULL;
-            rc = mosquitto_username_pw_set(mosq, config.username, password);
-            if (rc != MOSQ_ERR_SUCCESS) {
-                flog(NULL, "Unable to set username and password\n");
-                goto terminate;
-            }
-        }
-
-        // Set TLS options if not null in config
-        if (strlen(config.ca_cert_path) > 0) {
-            char *ca_cert = config.ca_cert_path;
-            char *cert = NULL;
-            char *key = NULL;
-
-            // Check if cert and key are provided
-            if (strlen(config.cert_path) > 0 || strlen(config.key_path) > 0) {
-                if (strlen(config.cert_path) > 0 &&
-                    strlen(config.key_path) > 0) {
-                    cert = config.cert_path;
-                    key = config.key_path;
-                } else {
-                    flog(NULL,
-                         "Unable to set TLS options: cert and key must be "
-                         "provided together\n");
-                    goto terminate;
-                }
-            }
-
-            rc = mosquitto_tls_set(mosq, ca_cert, NULL, cert, key, NULL);
-            if (rc != MOSQ_ERR_SUCCESS) {
-                flog(NULL, "Unable to set TLS options\n");
-                goto terminate;
-            }
-
-            // verify_ca_cert=true verifies the certificate chain and
-            // hostname. Setting it to false disables both checks consistently.
-            int cert_reqs = config.verify_ca_cert ? 1 : 0;
-            const char *tls_version =
-                strlen(config.tls_version) > 0 ? config.tls_version : NULL;
-            rc = mosquitto_tls_opts_set(mosq, cert_reqs, tls_version, NULL);
-            if (rc != MOSQ_ERR_SUCCESS) {
-                flog(NULL, "Unable to set TLS options\n");
-                goto terminate;
-            }
-
-            rc = mosquitto_tls_insecure_set(mosq, !config.verify_ca_cert);
-            if (rc != MOSQ_ERR_SUCCESS) {
-                flog(NULL, "Unable to set TLS certificate verification\n");
-                goto terminate;
-            }
-        }
-
-        // MQTT protocol version
-        rc = mosquitto_opts_set(
-            mosq, MOSQ_OPT_PROTOCOL_VERSION, &config.mqtt_protocol_version);
-        if (rc != MOSQ_ERR_SUCCESS) {
-            flog(NULL, "Unable to set MQTT protocol version\n");
-            goto terminate;
-        }
-
-        if (config.keepalive != 0 && config.keepalive < 5) {
-            flog(NULL,
-                 "invalid MQTT keepalive %u\n",
-                 (unsigned int)config.keepalive);
-            rc = MOSQ_ERR_INVAL;
-            goto terminate;
-        }
+    // Start the main loop
+    while (run) {
+        process_log_reopen_request();
         if (!run) {
-            rc = MOSQ_ERR_SUCCESS;
-            goto terminate;
+            break;
         }
-
-        // libmosquitto documents connect_async for loop_start rather than a
-        // manual loop, but the manual loop path is retained for compatibility
-        // with existing deployments on 2.x. Older releases fall back to the
-        // blocking connect API, where signal delivery may be delayed while
-        // the connection attempt is in progress.
-#if defined(LIBMOSQUITTO_VERSION_NUMBER) &&                                    \
-    LIBMOSQUITTO_VERSION_NUMBER >= 2000000
-        rc = mosquitto_connect_async(
-            mosq, config.host, config.port, config.keepalive);
-#else
-        rc =
-            mosquitto_connect(mosq, config.host, config.port, config.keepalive);
-#endif
-        if (rc != MOSQ_ERR_SUCCESS && !mqtt_connect_error_is_transient(rc)) {
-            flog(NULL,
-                 "Unable to connect to MQTT broker: %s\n",
-                 mosquitto_strerror(rc));
-            goto terminate;
-        }
-        if (!run) {
-            rc = MOSQ_ERR_SUCCESS;
-            goto terminate;
-        }
-        if (daemon_status_fd >= 0) {
-            notify_daemon_status(0);
-        }
-
-        // Start the main loop
-        while (run) {
+        if (rc == MOSQ_ERR_SUCCESS) {
+            errno = 0;
+            rc = mosquitto_loop(mosq, 1000, 1);
+            int loop_errno = errno;
             process_log_reopen_request();
             if (!run) {
                 break;
             }
-            if (rc == MOSQ_ERR_SUCCESS) {
-                errno = 0;
-                rc = mosquitto_loop(mosq, 1000, 1);
-                int loop_errno = errno;
-                process_log_reopen_request();
-                if (!run) {
-                    break;
-                }
-                // A SIGHUP may interrupt the poll inside mosquitto_loop;
-                // retry without treating it as a broker connection failure.
-                if (rc == MOSQ_ERR_ERRNO && loop_errno == EINTR) {
-                    rc = MOSQ_ERR_SUCCESS;
-                }
+            // A SIGHUP may interrupt the poll inside mosquitto_loop; retry
+            // without treating it as a broker connection failure.
+            if (rc == MOSQ_ERR_ERRNO && loop_errno == EINTR) {
+                rc = MOSQ_ERR_SUCCESS;
             }
-            automation_dispatch_pending();
-            if (!run) {
+            if (rc != MOSQ_ERR_SUCCESS) {
+                // Mark the connection unusable before dispatching queued
+                // replies so they stay queued instead of being dropped.
+                mqtt_client_set_connected(false);
+            }
+        }
+        automation_dispatch_pending();
+        if (run && rc == MOSQ_ERR_SUCCESS &&
+            mqtt_client_take_reconnect_request()) {
+            mqtt_client_set_connected(false);
+            rc = MOSQ_ERR_CONN_LOST;
+        }
+        if (!run) {
+            break;
+        }
+        automation_emit_timer();
+        if (!run) {
+            break;
+        }
+        if (rc != MOSQ_ERR_SUCCESS) {
+            flog(NULL, "connection error: %s\n", mosquitto_strerror(rc));
+            automation_emit_mqtt_disconnected(mosquitto_strerror(rc));
+            if (!run ||
+                sleep_interruptible_seconds(config.reconnect_delay) != 0) {
                 break;
             }
-            automation_emit_timer();
+            rc = mqtt_connect_retry(mosq, &config, 1);
             if (!run) {
                 break;
             }
             if (rc != MOSQ_ERR_SUCCESS) {
-                flog(NULL, "connection error: %s\n", mosquitto_strerror(rc));
-                automation_emit_mqtt_disconnected(mosquitto_strerror(rc));
-                if (!run ||
-                    sleep_interruptible_seconds(config.reconnect_delay) != 0) {
-                    break;
-                }
-#if defined(LIBMOSQUITTO_VERSION_NUMBER) &&                                    \
-    LIBMOSQUITTO_VERSION_NUMBER >= 2000000
-                rc = mosquitto_reconnect_async(mosq);
-#else
-                rc = mosquitto_reconnect(mosq);
-#endif
-                if (rc != MOSQ_ERR_SUCCESS) {
-                    flog(NULL, "reconnect error: %s\n", mosquitto_strerror(rc));
-                }
+                flog(NULL, "reconnect error: %s\n", mosquitto_strerror(rc));
             }
         }
-        if (!run) {
-            rc = MOSQ_ERR_SUCCESS;
-        }
-    terminate:;
-    } else {
-        rc = MOSQ_ERR_NOMEM;
-        flog(NULL, "Unable to create MQTT client: out of memory\n");
+    }
+    if (!run) {
+        rc = MOSQ_ERR_SUCCESS;
     }
 
 shutdown:
     // Any pending readiness notification means startup failed before the
     // local MQTT/TLS setup completed.
-    if (daemon_status_fd >= 0) {
-        notify_daemon_status(1);
-    }
+    notify_daemon_status(1);
     // Block new requests before draining so shutdown callbacks cannot spawn
     // workers after the wait and race with config/log lifetime teardown.
     request_begin_shutdown();
@@ -1758,7 +2037,7 @@ shutdown:
         unlink_pidfile();
         _exit(EXIT_FAILURE);
     }
-    automation_dispatch_pending();
+    automation_dispatch_shutdown();
     if (mosq != NULL) {
         mosquitto_destroy(mosq);
     }
@@ -1766,9 +2045,7 @@ shutdown:
         mosquitto_lib_cleanup();
     }
     automation_emit_gateway_stopping();
-    automation_shutdown();
-    filter_free(&config.head);
-    serial_gateway_free(&config.serial_head);
+    teardown_config_state(&config);
 
     unlink_pidfile();
     close_logfile();
@@ -1776,24 +2053,8 @@ shutdown:
     return rc;
 
 startup_failure:
-    if (daemon_status_fd >= 0) {
-        notify_daemon_status(1);
-    }
-    unlink_pidfile();
-    automation_shutdown();
-    filter_free(&config.head);
-    serial_gateway_free(&config.serial_head);
-    close_logfile();
-    return EXIT_FAILURE;
+    return finish_startup(&config, EXIT_FAILURE);
 
 early_shutdown:
-    if (daemon_status_fd >= 0) {
-        notify_daemon_status(1);
-    }
-    unlink_pidfile();
-    automation_shutdown();
-    filter_free(&config.head);
-    serial_gateway_free(&config.serial_head);
-    close_logfile();
-    return EXIT_SUCCESS;
+    return finish_startup(&config, EXIT_SUCCESS);
 }

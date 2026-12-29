@@ -39,7 +39,9 @@ docker push "$image:$version"
 
 Run that command once per target after a vendor SDK line changes. It downloads
 the archive only when it is not already in `teltonika/downloads`, verifies both
-vendor MD5 and the pinned SHA-256, and creates a compact image. The build stays
+vendor MD5 and the pinned SHA-256, and creates the requested image profile
+(compact `compiler` without `build_dir`, or `package-builder` retaining target
+dependency `build_dir` trees). The build stays
 on the maintainer machine: GitHub Actions only pulls the finished image to make
 an IPK. Publish both `latest` and the SDK version tag; release package builds
 use `latest`, while the version tag is the retained, reproducible reference.

@@ -357,6 +357,15 @@ test_filter_match_serial(void) {
     request.register_addr = 20;
     CU_ASSERT_EQUAL(filter_match(filters_head, &request), -1);
 
+    // An empty serial_id is not a wildcard; only "*" matches every gateway.
+    request.register_addr = 5;
+    serial_filter->serial_id[0] = '\0';
+    CU_ASSERT_EQUAL(filter_match(filters_head, &request), -1);
+    strcpy(serial_filter->serial_id, "*");
+    CU_ASSERT_EQUAL(filter_match(filters_head, &request), 0);
+    memset(serial_filter->serial_id, 'x', sizeof(serial_filter->serial_id));
+    CU_ASSERT_EQUAL(filter_match(filters_head, &request), -1);
+
     filter_free(&filters_head);
 }
 
@@ -527,6 +536,14 @@ test_filter_match_ipv4_mapped_strict(void) {
     request.ip_type = IP_TYPE_IPV4;
     strncpy(request.ip, "203.0.113.9", sizeof(request.ip) - 1);
     CU_ASSERT_EQUAL(filter_match(filter, &request), 0);
+
+    // Non-NUL-terminated programmatic request fields must fail closed.
+    request_t bad_ip = request;
+    memset(bad_ip.ip, '1', sizeof(bad_ip.ip));
+    CU_ASSERT_EQUAL(filter_match(filter, &bad_ip), -1);
+    request_t bad_port = request;
+    memset(bad_port.port, '5', sizeof(bad_port.port));
+    CU_ASSERT_EQUAL(filter_match(filter, &bad_port), -1);
 
     memset(request.ip, 0, sizeof(request.ip));
     request.ip_type = IP_TYPE_IPV6;

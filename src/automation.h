@@ -24,6 +24,7 @@ void automation_queue_modbus_result(const request_t *request,
                                     int succeeded,
                                     const char *reason);
 int automation_dispatch_pending(void);
+int automation_dispatch_shutdown(void);
 int automation_emit_timer(void);
 
 #endif

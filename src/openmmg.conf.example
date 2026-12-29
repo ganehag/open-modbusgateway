@@ -1,3 +1,12 @@
+# Development-only defaults: the local broker connection below is plaintext
+# and unauthenticated. For production, configure TLS and credentials, for
+# example:
+# 	option port '8883'
+# 	option username 'openmmg'
+# 	option password 'change-me'
+# 	option ca_cert_path '/etc/openmmg/ca.crt'
+# 	option verify_ca_cert 'true'
+# 	option tls_version 'tlsv1.2'
 config mqtt
 	option host '127.0.0.1'
 	option port '1883'
@@ -27,21 +36,21 @@ config rule
 	option register_address '1-65536'
 
 config rule
-	option ip '::ffff:192.168.1.1/120'
+	option ip '::ffff:192.168.1.1/128'
 	option port '502, 5020-5025'
 	option slave_id '1'
 	option function '3'
 	option register_address '1-100'
 
 config rule
-	option ip '::ffff:192.168.2.1/120'
+	option ip '::ffff:192.168.2.1/128'
 	option port '502, 5020-5025'
 	option slave_id '1'
 	option function '3'
 	option register_address '1-100'
 
 config rule
-	option ip '::ffff:172.16.0.1/120'
+	option ip '::ffff:172.16.0.1/128'
 	option port '5020'
 	option slave_id '1'
 	option function '3'

@@ -11,6 +11,7 @@
 #include <lualib.h>
 #include <modbus/modbus.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +34,7 @@
 #define AUTOMATION_TARGET_ID_MAX ((unsigned int)INT_MAX)
 #define AUTOMATION_MAX_PENDING_RESULTS 1024
 #define AUTOMATION_MAX_PENDING_INTERNAL_RESULTS 1024
+#define AUTOMATION_MAX_EVENTS_PER_DISPATCH 64U
 #define AUTOMATION_LOG_MESSAGE_LIMIT 256
 #define AUTOMATION_LOG_LINE_QUOTA 32
 #define AUTOMATION_LOG_BYTE_QUOTA 8192
@@ -45,7 +47,17 @@
 #define AUTOMATION_DEFAULT_REQUEST_TIMEOUT 10U
 #define AUTOMATION_SCRIPT_SIZE_LIMIT (1024U * 1024U)
 #define AUTOMATION_REGISTRY_SETMETATABLE "openmmg.automation.setmetatable"
+#define AUTOMATION_REGISTRY_TOSTRING "openmmg.automation.tostring"
+#define AUTOMATION_REGISTRY_TONUMBER "openmmg.automation.tonumber"
 #define AUTOMATION_REGISTRY_STRING_REP "openmmg.automation.string.rep"
+#define AUTOMATION_REGISTRY_STRING_LOWER "openmmg.automation.string.lower"
+#define AUTOMATION_REGISTRY_STRING_UPPER "openmmg.automation.string.upper"
+#define AUTOMATION_REGISTRY_STRING_SUB "openmmg.automation.string.sub"
+#define AUTOMATION_REGISTRY_STRING_REVERSE "openmmg.automation.string.reverse"
+#define AUTOMATION_REGISTRY_STRING_FORMAT "openmmg.automation.string.format"
+#define AUTOMATION_REGISTRY_STRING_BYTE "openmmg.automation.string.byte"
+#define AUTOMATION_REGISTRY_STRING_CHAR "openmmg.automation.string.char"
+#define AUTOMATION_CALLBACK_ALLOC_LIMIT (8U * 1024U * 1024U)
 #define AUTOMATION_REGISTRY_TABLE_CONCAT "openmmg.automation.table.concat"
 #define AUTOMATION_REGISTRY_TABLE_INSERT "openmmg.automation.table.insert"
 #define AUTOMATION_REGISTRY_TABLE_REMOVE "openmmg.automation.table.remove"
@@ -70,12 +82,20 @@ static int in_internal_write_callback;
 static int memory_error_pending;
 static int protected_trampoline_ref = -1;
 static size_t automation_memory_used;
+static uint64_t callback_allocated_bytes;
+static int64_t active_dispatch_deadline_ms;
 static int64_t last_timer_ms;
 static const config_t *active_config;
 static const request_t *active_request;
 static const config_t *automation_config;
 
 static int automation_deadline_remaining_ms(unsigned int *remaining_ms);
+static int automation_global_log_allowed(size_t length);
+static int automation_get_integer(lua_State *state,
+                                  int index,
+                                  lua_Integer minimum,
+                                  lua_Integer maximum,
+                                  lua_Integer *value);
 
 typedef struct {
     unsigned int id;
@@ -88,16 +108,21 @@ static unsigned int next_target_id = 1;
 typedef struct automation_event {
     char reason[128];
     int succeeded;
+    int response_transformed;
+    int transform_failed;
+    int result_callback_emitted;
     request_t request;
     struct automation_event *next;
 } automation_event_t;
 
-static automation_event_t *event_queue_head;
-static automation_event_t *event_queue_tail;
-static size_t event_queue_count;
-static automation_event_t *internal_event_queue_head;
-static automation_event_t *internal_event_queue_tail;
-static size_t internal_event_queue_count;
+typedef struct {
+    automation_event_t *head;
+    automation_event_t *tail;
+    size_t count;
+} automation_event_queue_t;
+
+static automation_event_queue_t event_queue;
+static automation_event_queue_t internal_event_queue;
 static size_t internal_submissions_outstanding;
 static pthread_mutex_t event_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -149,8 +174,19 @@ automation_lua_alloc(void *userdata,
          new_size - previous_size > AUTOMATION_MEMORY_LIMIT - *used)) {
         return NULL;
     }
+    if (new_size > previous_size) {
+        uint64_t growth = (uint64_t)(new_size - previous_size);
+        if (growth > AUTOMATION_CALLBACK_ALLOC_LIMIT ||
+            callback_allocated_bytes >
+                AUTOMATION_CALLBACK_ALLOC_LIMIT - growth) {
+            return NULL;
+        }
+    }
     void *result = realloc(pointer, new_size);
     if (result != NULL) {
+        if (new_size > previous_size) {
+            callback_allocated_bytes += (uint64_t)(new_size - previous_size);
+        }
         *used = *used - previous_size + new_size;
     }
     return result;
@@ -173,16 +209,60 @@ automation_free_events(automation_event_t *event) {
 }
 
 static void
+automation_event_queue_push_back(automation_event_queue_t *queue,
+                                 automation_event_t *event) {
+    event->next = NULL;
+    if (queue->tail == NULL) {
+        queue->head = event;
+    } else {
+        queue->tail->next = event;
+    }
+    queue->tail = event;
+    queue->count++;
+}
+
+static void
+automation_event_queue_push_front(automation_event_queue_t *queue,
+                                  automation_event_t *event) {
+    event->next = queue->head;
+    queue->head = event;
+    if (queue->tail == NULL) {
+        queue->tail = event;
+    }
+    queue->count++;
+}
+
+static automation_event_t *
+automation_event_queue_pop_front(automation_event_queue_t *queue) {
+    automation_event_t *event = queue->head;
+    if (event == NULL) {
+        return NULL;
+    }
+    queue->head = event->next;
+    if (queue->head == NULL) {
+        queue->tail = NULL;
+    }
+    queue->count--;
+    event->next = NULL;
+    return event;
+}
+
+static automation_event_t *
+automation_event_queue_detach_all(automation_event_queue_t *queue) {
+    automation_event_t *event = queue->head;
+    queue->head = NULL;
+    queue->tail = NULL;
+    queue->count = 0;
+    return event;
+}
+
+static void
 automation_clear_event_queue(void) {
     pthread_mutex_lock(&event_queue_mutex);
-    automation_event_t *external = event_queue_head;
-    automation_event_t *internal = internal_event_queue_head;
-    event_queue_head = NULL;
-    event_queue_tail = NULL;
-    event_queue_count = 0;
-    internal_event_queue_head = NULL;
-    internal_event_queue_tail = NULL;
-    internal_event_queue_count = 0;
+    automation_event_t *external =
+        automation_event_queue_detach_all(&event_queue);
+    automation_event_t *internal =
+        automation_event_queue_detach_all(&internal_event_queue);
     internal_submissions_outstanding = 0;
     pthread_mutex_unlock(&event_queue_mutex);
 
@@ -223,6 +303,62 @@ automation_set_raw_global(lua_State *state, const char *name, int value_index) {
     lua_pushvalue(state, value);
     lua_rawset(state, -3);
     lua_pop(state, 1);
+}
+
+static void
+automation_set_integer_field(lua_State *state,
+                             const char *key,
+                             lua_Integer value) {
+    lua_pushinteger(state, value);
+    lua_setfield(state, -2, key);
+}
+
+static void
+automation_set_string_field(lua_State *state,
+                            const char *key,
+                            const char *value) {
+    lua_pushstring(state, value);
+    lua_setfield(state, -2, key);
+}
+
+static void
+automation_set_cfunction_field(lua_State *state,
+                               const char *key,
+                               lua_CFunction function) {
+    lua_pushcfunction(state, function);
+    lua_setfield(state, -2, key);
+}
+
+static void
+automation_push_u16_array(lua_State *state,
+                          const uint16_t *values,
+                          uint16_t count) {
+    lua_newtable(state);
+    for (uint16_t i = 0; i < count; i++) {
+        lua_pushinteger(state, values[i]);
+        lua_rawseti(state, -2, i + 1);
+    }
+}
+
+static int
+automation_table_to_u16(lua_State *state,
+                        int table_index,
+                        uint16_t *values,
+                        size_t count,
+                        lua_Integer max_value) {
+    int table = automation_abs_index(state, table_index);
+    for (size_t i = 0; i < count; i++) {
+        lua_rawgeti(state, table, (int)i + 1);
+        lua_Integer value;
+        int invalid =
+            automation_get_integer(state, -1, 0, max_value, &value) != 0;
+        lua_pop(state, 1);
+        if (invalid) {
+            return -1;
+        }
+        values[i] = (uint16_t)value;
+    }
+    return 0;
 }
 
 static void
@@ -390,9 +526,22 @@ automation_run_protected(automation_lua_operation_t operation, void *data) {
 }
 
 static void
+automation_log_limited(const char *format, ...) {
+    char message[AUTOMATION_LOG_MESSAGE_LIMIT + 128];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    size_t length = strlen(message);
+    if (automation_global_log_allowed(length)) {
+        flog(NULL, "%s", message);
+    }
+}
+
+static void
 automation_log_lua_error(const char *label) {
     if (automation_state == NULL) {
-        flog(NULL, "%s: unknown Lua error\n", label);
+        automation_log_limited("%s: unknown Lua error\n", label);
         return;
     }
     int type = lua_type(automation_state, -1);
@@ -402,14 +551,12 @@ automation_log_lua_error(const char *label) {
         char safe_message[AUTOMATION_LOG_MESSAGE_LIMIT + 1];
         automation_sanitize_text(
             safe_message, sizeof(safe_message), message, length);
-        flog(NULL, "%s: %s\n", label, safe_message);
+        automation_log_limited("%s: %s\n", label, safe_message);
     } else if (type == LUA_TNUMBER) {
-        flog(NULL,
-             "%s: %.14g\n",
-             label,
-             (double)lua_tonumber(automation_state, -1));
+        automation_log_limited(
+            "%s: %.14g\n", label, (double)lua_tonumber(automation_state, -1));
     } else {
-        flog(NULL, "%s: unknown Lua error\n", label);
+        automation_log_limited("%s: unknown Lua error\n", label);
     }
 }
 
@@ -419,7 +566,7 @@ automation_report_lua_error(const char *label, int status) {
         automation_log_lua_error(label);
         lua_pop(automation_state, 1);
     } else {
-        flog(NULL, "%s: Lua execution unavailable\n", label);
+        automation_log_limited("%s: Lua execution unavailable\n", label);
     }
 }
 
@@ -453,6 +600,22 @@ automation_raise_abort(lua_State *state) {
     return luaL_error(state, "automation instruction limit exceeded");
 }
 
+static int
+automation_clear_and_raise_abort(lua_State *state) {
+    lua_settop(state, 0);
+    return automation_raise_abort(state);
+}
+
+static int64_t
+automation_callback_deadline(int64_t now_ms) {
+    int64_t deadline = now_ms + AUTOMATION_CALLBACK_BUDGET_MS;
+    if (active_dispatch_deadline_ms > 0 &&
+        active_dispatch_deadline_ms < deadline) {
+        deadline = active_dispatch_deadline_ms;
+    }
+    return deadline;
+}
+
 // Hook chains (before-request hooks and after-response hooks) share one
 // wall-clock deadline and one log/submission quota. Lifecycle/event callbacks
 // and script loading still run with fresh per-callback budgets.
@@ -466,7 +629,7 @@ automation_begin_budget_chain(void) {
     if (automation_now_ms(&now_ms) != 0) {
         return -1;
     }
-    callback_deadline_ms = now_ms + AUTOMATION_CALLBACK_BUDGET_MS;
+    callback_deadline_ms = automation_callback_deadline(now_ms);
     automation_reset_callback_quotas();
     callback_chain_depth = 1;
     return 0;
@@ -483,6 +646,8 @@ automation_end_budget_chain(void) {
     }
 }
 
+static unsigned int automation_gc_counter;
+
 static int
 automation_run_budgeted(const char *label,
                         automation_lua_operation_t operation,
@@ -492,8 +657,19 @@ automation_run_budgeted(const char *label,
         return -1;
     }
     // Lua 5.1/LuaJIT do not retry allocations after GC on failure; reclaim
-    // unreachable garbage left by a previous rejected allocation first.
+    // unreachable garbage left by a previous rejected allocation when memory
+    // pressure is high or periodically, rather than on every callback.
+    automation_gc_counter++;
+#if LUA_VERSION_NUM < 502
+    // Lua 5.1/LuaJIT do not retry allocations after GC on failure.
     automation_collect_garbage(automation_state);
+#else
+    if (automation_memory_used >= AUTOMATION_MEMORY_LIMIT / 2U ||
+        (automation_gc_counter % 64U) == 0U) {
+        automation_collect_garbage(automation_state);
+    }
+#endif
+    callback_allocated_bytes = 0;
     memory_error_pending = 0;
     instruction_budget = AUTOMATION_INSTRUCTION_LIMIT;
     instruction_exhausted = 0;
@@ -502,7 +678,8 @@ automation_run_budgeted(const char *label,
         unsigned int remaining_ms = 0;
         if (callback_chain_depth <= 0 ||
             automation_deadline_remaining_ms(&remaining_ms) != 0) {
-            flog(NULL, "%s: automation callback time budget exceeded\n", label);
+            automation_log_limited(
+                "%s: automation callback time budget exceeded\n", label);
             return -1;
         }
     } else {
@@ -510,10 +687,10 @@ automation_run_budgeted(const char *label,
         callback_deadline_ms = 0;
         int64_t now_ms = 0;
         if (automation_now_ms(&now_ms) != 0) {
-            flog(NULL, "%s: clock unavailable\n", label);
+            automation_log_limited("%s: clock unavailable\n", label);
             return -1;
         }
-        callback_deadline_ms = now_ms + AUTOMATION_CALLBACK_BUDGET_MS;
+        callback_deadline_ms = automation_callback_deadline(now_ms);
     }
     lua_sethook(automation_state,
                 lua_instruction_hook,
@@ -539,18 +716,15 @@ automation_run_budgeted(const char *label,
         automation_collect_garbage(automation_state);
         memory_error_pending = 0;
     }
-    if (deadline_exhausted) {
+    if (deadline_exhausted || instruction_exhausted) {
         if (status > 0) {
             lua_pop(automation_state, 1);
         }
-        flog(NULL, "%s: automation callback time budget exceeded\n", label);
-        return -1;
-    }
-    if (instruction_exhausted) {
-        if (status > 0) {
-            lua_pop(automation_state, 1);
-        }
-        flog(NULL, "%s: automation instruction limit exceeded\n", label);
+        automation_log_limited(
+            deadline_exhausted
+                ? "%s: automation callback time budget exceeded\n"
+                : "%s: automation instruction limit exceeded\n",
+            label);
         return -1;
     }
     if (status != LUA_OK) {
@@ -570,15 +744,10 @@ lua_automation_pcall(lua_State *state) {
     if (status == LUA_ERRMEM) {
         memory_error_pending = 1;
     }
-    if (memory_error_pending) {
-        automation_collect_garbage(state);
-        memory_error_pending = 0;
-    }
     // Script pcall/xpcall must not be able to swallow instruction or deadline
     // exhaustion; re-raise until the protected top-level callback catches it.
     if (automation_abort_pending()) {
-        lua_settop(state, 0);
-        return automation_raise_abort(state);
+        return automation_clear_and_raise_abort(state);
     }
     if (status == LUA_OK) {
         lua_pushboolean(state, 1);
@@ -613,13 +782,8 @@ lua_automation_xpcall(lua_State *state) {
     if (status == LUA_ERRMEM) {
         memory_error_pending = 1;
     }
-    if (memory_error_pending) {
-        automation_collect_garbage(state);
-        memory_error_pending = 0;
-    }
     if (automation_abort_pending()) {
-        lua_settop(state, 0);
-        return automation_raise_abort(state);
+        return automation_clear_and_raise_abort(state);
     }
     if (status == LUA_OK) {
         lua_remove(state, 1);
@@ -640,13 +804,8 @@ lua_automation_xpcall(lua_State *state) {
     if (handler_status == LUA_ERRMEM) {
         memory_error_pending = 1;
     }
-    if (memory_error_pending) {
-        automation_collect_garbage(state);
-        memory_error_pending = 0;
-    }
     if (automation_abort_pending()) {
-        lua_settop(state, 0);
-        return automation_raise_abort(state);
+        return automation_clear_and_raise_abort(state);
     }
     if (handler_status != LUA_OK) {
         lua_pop(state, 1);
@@ -717,11 +876,23 @@ automation_call_registry_function(lua_State *state,
     if (status != LUA_OK) {
         if (status == LUA_ERRMEM) {
             memory_error_pending = 1;
-            automation_collect_garbage(state);
         }
         return lua_error(state);
     }
-    return result_count;
+    return result_count == LUA_MULTRET ? lua_gettop(state) : result_count;
+}
+
+static void
+automation_charge_instruction_cost(lua_State *state, uint64_t cost) {
+    if (cost == 0) {
+        return;
+    }
+    if (instruction_budget <= 0 || cost >= (uint64_t)instruction_budget) {
+        instruction_budget = 0;
+        instruction_exhausted = 1;
+        luaL_error(state, "automation instruction limit exceeded");
+    }
+    instruction_budget -= (int)cost;
 }
 
 static int
@@ -817,15 +988,156 @@ lua_automation_string_rep(lua_State *state) {
         lua_pushliteral(state, "");
         return 1;
     }
+    uint64_t repeat_cost = total / 64U + 1U;
+    automation_charge_instruction_cost(state, repeat_cost);
     return automation_call_registry_function(
         state, AUTOMATION_REGISTRY_STRING_REP, 1);
 }
 
 static int
+lua_automation_string_bounded_transform(lua_State *state,
+                                        const char *registry_key) {
+    size_t length = 0;
+    luaL_checklstring(state, 1, &length);
+    uint64_t cost = (uint64_t)length / 64U + 1U;
+    automation_charge_instruction_cost(state, cost);
+    return automation_call_registry_function(state, registry_key, 1);
+}
+
+static int
+lua_automation_string_lower(lua_State *state) {
+    return lua_automation_string_bounded_transform(
+        state, AUTOMATION_REGISTRY_STRING_LOWER);
+}
+
+static int
+lua_automation_string_upper(lua_State *state) {
+    return lua_automation_string_bounded_transform(
+        state, AUTOMATION_REGISTRY_STRING_UPPER);
+}
+
+static int
+lua_automation_string_sub(lua_State *state) {
+    return lua_automation_string_bounded_transform(
+        state, AUTOMATION_REGISTRY_STRING_SUB);
+}
+
+static int
+lua_automation_string_reverse(lua_State *state) {
+    return lua_automation_string_bounded_transform(
+        state, AUTOMATION_REGISTRY_STRING_REVERSE);
+}
+
+static int
+lua_automation_string_format(lua_State *state) {
+    int argument_count = lua_gettop(state);
+    uint64_t estimated = 0;
+    for (int i = 1; i <= argument_count; i++) {
+        int type = lua_type(state, i);
+        if (type == LUA_TSTRING) {
+            estimated += (uint64_t)lua_rawlen(state, i);
+        } else if (type == LUA_TNUMBER || type == LUA_TBOOLEAN ||
+                   type == LUA_TNIL) {
+            estimated += 32U;
+        } else {
+            return luaL_argerror(
+                state, i, "string.format supports primitive values only");
+        }
+    }
+    size_t format_length = 0;
+    const char *format = luaL_checklstring(state, 1, &format_length);
+    for (size_t i = 0; i < format_length; i++) {
+        if (format[i] != '%') {
+            continue;
+        }
+        i++;
+        if (i < format_length && format[i] == '%') {
+            continue;
+        }
+        // Estimate the widest possible formatted output including width and
+        // precision digits, not just input string lengths.
+        uint64_t spec_cost = 400U;
+        uint64_t digits = 0;
+        while (i < format_length &&
+               (format[i] == '-' || format[i] == '+' || format[i] == ' ' ||
+                format[i] == '#' || format[i] == '0')) {
+            i++;
+        }
+        while (i < format_length && format[i] >= '0' && format[i] <= '9') {
+            digits = digits * 10U + (uint64_t)(format[i] - '0');
+            i++;
+        }
+        if (i < format_length && format[i] == '.') {
+            i++;
+            uint64_t precision = 0;
+            while (i < format_length && format[i] >= '0' && format[i] <= '9') {
+                precision = precision * 10U + (uint64_t)(format[i] - '0');
+                i++;
+            }
+            spec_cost += precision;
+        }
+        spec_cost += digits;
+        if (estimated > UINT64_MAX - spec_cost) {
+            estimated = UINT64_MAX;
+        } else {
+            estimated += spec_cost;
+        }
+    }
+    uint64_t cost = estimated / 64U + 1U;
+    automation_charge_instruction_cost(state, cost);
+    return automation_call_registry_function(
+        state, AUTOMATION_REGISTRY_STRING_FORMAT, 1);
+}
+
+static int
+lua_automation_string_byte(lua_State *state) {
+    size_t length = 0;
+    luaL_checklstring(state, 1, &length);
+    uint64_t cost = (uint64_t)length / 8U + 1U;
+    automation_charge_instruction_cost(state, cost);
+    return automation_call_registry_function(
+        state, AUTOMATION_REGISTRY_STRING_BYTE, LUA_MULTRET);
+}
+
+static int
+lua_automation_string_char(lua_State *state) {
+    int argument_count = lua_gettop(state);
+    uint64_t cost = (uint64_t)argument_count * 2U + 1U;
+    automation_charge_instruction_cost(state, cost);
+    return automation_call_registry_function(
+        state, AUTOMATION_REGISTRY_STRING_CHAR, 1);
+}
+
+static int
+lua_automation_tostring(lua_State *state) {
+    int type = lua_type(state, 1);
+    if (type == LUA_TSTRING) {
+        lua_settop(state, 1);
+        return 1;
+    }
+    if (type != LUA_TNUMBER && type != LUA_TBOOLEAN && type != LUA_TNIL) {
+        return luaL_error(state, "tostring supports only primitive values");
+    }
+    return automation_call_registry_function(
+        state, AUTOMATION_REGISTRY_TOSTRING, 1);
+}
+
+static int
+lua_automation_tonumber(lua_State *state) {
+    uint64_t cost = 1U;
+    if (lua_type(state, 1) == LUA_TSTRING) {
+        cost += (uint64_t)lua_rawlen(state, 1) / 8U;
+    }
+    automation_charge_instruction_cost(state, cost);
+    return automation_call_registry_function(
+        state, AUTOMATION_REGISTRY_TONUMBER, 1);
+}
+
+static int
 automation_require_plain_table(lua_State *state,
                                int index,
-                               size_t *length,
-                               size_t *limit_exceeded) {
+                               const char *function_name,
+                               size_t *length) {
     int table = automation_abs_index(state, index);
     luaL_checktype(state, table, LUA_TTABLE);
     if (lua_getmetatable(state, table)) {
@@ -833,18 +1145,17 @@ automation_require_plain_table(lua_State *state,
         return luaL_argerror(state, table, "table must not have a metatable");
     }
     *length = lua_rawlen(state, table);
-    *limit_exceeded = *length > AUTOMATION_TABLE_LENGTH_LIMIT;
+    if (*length > AUTOMATION_TABLE_LENGTH_LIMIT) {
+        return luaL_error(state, "%s table too large", function_name);
+    }
     return table;
 }
 
 static int
 lua_automation_table_concat(lua_State *state) {
     size_t length = 0;
-    size_t oversized = 0;
-    int table = automation_require_plain_table(state, 1, &length, &oversized);
-    if (oversized) {
-        return luaL_error(state, "table.concat table too large");
-    }
+    int table =
+        automation_require_plain_table(state, 1, "table.concat", &length);
     size_t ignored_separator_length = 0;
     luaL_optlstring(state, 2, "", &ignored_separator_length);
     lua_Integer start = 1;
@@ -871,13 +1182,8 @@ lua_automation_table_concat(lua_State *state) {
     uint64_t element_count = (uint64_t)(end - start + 1);
     uint64_t instruction_cost =
         element_count * (uint64_t)AUTOMATION_TABLE_CONCAT_INSTRUCTION_COST;
-    if (instruction_budget <= 0 ||
-        instruction_cost >= (uint64_t)instruction_budget) {
-        instruction_budget = 0;
-        instruction_exhausted = 1;
-        return luaL_error(state, "automation instruction limit exceeded");
-    }
-    instruction_budget -= (int)instruction_cost;
+    automation_charge_instruction_cost(state, instruction_cost);
+    uint64_t byte_cost = 0;
     for (lua_Integer i = start; i <= end; i++) {
         lua_rawgeti(state, table, (int)i);
         int type = lua_type(state, -1);
@@ -885,8 +1191,25 @@ lua_automation_table_concat(lua_State *state) {
             lua_pop(state, 1);
             return luaL_error(state, "table.concat table contains holes");
         }
+        if (type == LUA_TSTRING) {
+            uint64_t length_bytes = (uint64_t)lua_rawlen(state, -1);
+            uint64_t cost = length_bytes / 64U;
+            byte_cost =
+                UINT64_MAX - byte_cost < cost ? UINT64_MAX : byte_cost + cost;
+        }
         lua_pop(state, 1);
     }
+    if (ignored_separator_length > 0 && element_count > 1) {
+        uint64_t separator_bytes = (uint64_t)ignored_separator_length;
+        if (element_count - 1 > UINT64_MAX / separator_bytes) {
+            byte_cost = UINT64_MAX;
+        } else {
+            uint64_t cost = ((element_count - 1) * separator_bytes) / 64U;
+            byte_cost =
+                UINT64_MAX - byte_cost < cost ? UINT64_MAX : byte_cost + cost;
+        }
+    }
+    automation_charge_instruction_cost(state, byte_cost);
     return automation_call_registry_function(
         state, AUTOMATION_REGISTRY_TABLE_CONCAT, 1);
 }
@@ -894,11 +1217,7 @@ lua_automation_table_concat(lua_State *state) {
 static int
 lua_automation_table_insert(lua_State *state) {
     size_t length = 0;
-    size_t oversized = 0;
-    automation_require_plain_table(state, 1, &length, &oversized);
-    if (oversized) {
-        return luaL_error(state, "table.insert table too large");
-    }
+    automation_require_plain_table(state, 1, "table.insert", &length);
     int argument_count = lua_gettop(state);
     if (argument_count != 2 && argument_count != 3) {
         return luaL_error(state, "wrong number of arguments to 'insert'");
@@ -913,6 +1232,7 @@ lua_automation_table_insert(lua_State *state) {
             return luaL_error(state, "table.insert position out of range");
         }
     }
+    automation_charge_instruction_cost(state, (uint64_t)length + 1U);
     return automation_call_registry_function(
         state, AUTOMATION_REGISTRY_TABLE_INSERT, 0);
 }
@@ -920,11 +1240,7 @@ lua_automation_table_insert(lua_State *state) {
 static int
 lua_automation_table_remove(lua_State *state) {
     size_t length = 0;
-    size_t oversized = 0;
-    automation_require_plain_table(state, 1, &length, &oversized);
-    if (oversized) {
-        return luaL_error(state, "table.remove table too large");
-    }
+    automation_require_plain_table(state, 1, "table.remove", &length);
     int argument_count = lua_gettop(state);
     if (argument_count != 1 && argument_count != 2) {
         return luaL_error(state, "wrong number of arguments to 'remove'");
@@ -936,36 +1252,118 @@ lua_automation_table_remove(lua_State *state) {
             return luaL_error(state, "table.remove position out of range");
         }
     }
+    automation_charge_instruction_cost(state, (uint64_t)length + 1U);
     return automation_call_registry_function(
         state, AUTOMATION_REGISTRY_TABLE_REMOVE, 1);
 }
 
 static int
+automation_is_lua_function(lua_State *state, int index) {
+    int function_index = automation_abs_index(state, index);
+    if (!lua_isfunction(state, function_index) ||
+        lua_iscfunction(state, function_index)) {
+        return 0;
+    }
+    int top = lua_gettop(state);
+    lua_pushvalue(state, function_index);
+    lua_Debug info;
+    memset(&info, 0, sizeof(info));
+    int ok = lua_getinfo(state, ">S", &info);
+    lua_settop(state, top);
+    if (!ok || info.what == NULL || info.linedefined < 0) {
+        return 0;
+    }
+    return strcmp(info.what, "Lua") == 0 || strcmp(info.what, "main") == 0;
+}
+
+static int
 lua_automation_table_sort(lua_State *state) {
     size_t length = 0;
-    size_t oversized = 0;
-    int table = automation_require_plain_table(state, 1, &length, &oversized);
-    if (oversized) {
-        return luaL_error(state, "table.sort table too large");
-    }
+    int table = automation_require_plain_table(state, 1, "table.sort", &length);
     int argument_count = lua_gettop(state);
     if (argument_count > 2) {
         return luaL_error(state, "wrong number of arguments to 'sort'");
     }
-    if (argument_count == 2 && !lua_isnil(state, 2) &&
-        !lua_isfunction(state, 2)) {
-        return luaL_argerror(state, 2, "function expected");
+    int custom_comparator = argument_count == 2 && !lua_isnil(state, 2);
+    if (custom_comparator && !automation_is_lua_function(state, 2)) {
+        // C functions (and LuaJIT fast functions masquerading as Lua
+        // functions) would execute O(n log n) calls without invoking the Lua
+        // instruction hook, bypassing the callback budget.
+        return luaL_argerror(state, 2, "Lua function expected");
     }
+    // Work on an internal snapshot containing only primitive values. Lua
+    // callbacks (custom comparator or element metamethods) must never be able
+    // to mutate the data being sorted after validation/cost accounting, and
+    // elements with metatables are rejected outright so comparisons cannot
+    // invoke hook-free C metamethods.
+    lua_newtable(state);
+    int snapshot = lua_gettop(state);
+    size_t max_string_length = 0;
+    int element_type = -1;
     for (size_t i = 1; i <= length; i++) {
         lua_rawgeti(state, table, (int)i);
-        int is_nil = lua_isnil(state, -1);
-        lua_pop(state, 1);
-        if (is_nil) {
-            return luaL_error(state, "table.sort table contains holes");
+        int type = lua_type(state, -1);
+        if (type != LUA_TSTRING && type != LUA_TNUMBER) {
+            return luaL_error(
+                state, "table.sort supports only string and number elements");
         }
+        if (element_type == -1) {
+            element_type = type;
+        } else if (element_type != type) {
+            return luaL_error(
+                state, "table.sort does not support mixed element types");
+        }
+        if (type == LUA_TSTRING) {
+            size_t string_length = lua_rawlen(state, -1);
+            if (string_length > max_string_length) {
+                max_string_length = string_length;
+            }
+        }
+        lua_rawseti(state, snapshot, (int)i);
     }
-    return automation_call_registry_function(
-        state, AUTOMATION_REGISTRY_TABLE_SORT, 0);
+    // The native C sort performs string comparisons without invoking Lua
+    // hooks. Charge a proportional cost based on n*log2(n) comparisons and the
+    // longest string so long-string sorts cannot block past the instruction or
+    // wall-clock budget.
+    uint64_t comparisons = 0;
+    if (length > 1) {
+        size_t levels = 0;
+        for (size_t n = length - 1; n > 0; n >>= 1) {
+            levels++;
+        }
+        comparisons = (uint64_t)length * (uint64_t)levels;
+    }
+    uint64_t per_comparison = 1;
+    if (max_string_length > 16) {
+        per_comparison += (uint64_t)(max_string_length / 16);
+    }
+    uint64_t sort_cost = UINT64_MAX;
+    if (per_comparison == 0 || comparisons <= UINT64_MAX / per_comparison) {
+        sort_cost = comparisons * per_comparison;
+    }
+    automation_charge_instruction_cost(state, sort_cost);
+
+    automation_registry_get(state, AUTOMATION_REGISTRY_TABLE_SORT);
+    if (!lua_isfunction(state, -1)) {
+        return luaL_error(state, "automation helper unavailable");
+    }
+    lua_pushvalue(state, snapshot);
+    if (custom_comparator) {
+        lua_pushvalue(state, 2);
+    }
+    int status = lua_pcall(state, custom_comparator ? 2 : 1, 0, 0);
+    if (status != LUA_OK) {
+        if (status == LUA_ERRMEM) {
+            memory_error_pending = 1;
+        }
+        return lua_error(state);
+    }
+    for (size_t i = 1; i <= length; i++) {
+        lua_rawgeti(state, snapshot, (int)i);
+        lua_rawseti(state, table, (int)i);
+    }
+    lua_settop(state, argument_count);
+    return 0;
 }
 
 static unsigned int
@@ -1014,8 +1412,7 @@ automation_push_target(lua_State *state, const request_t *request) {
         return -1;
     }
     lua_newtable(state);
-    lua_pushinteger(state, id);
-    lua_setfield(state, -2, "id");
+    automation_set_integer_field(state, "id", id);
     return 0;
 }
 
@@ -1099,12 +1496,8 @@ automation_request_value_count(const request_t *request) {
 
 static void
 automation_push_request_values(lua_State *state, const request_t *request) {
-    uint16_t value_count = automation_request_value_count(request);
-    lua_newtable(state);
-    for (uint16_t i = 0; i < value_count; i++) {
-        lua_pushinteger(state, request->data[i]);
-        lua_rawseti(state, -2, i + 1);
-    }
+    automation_push_u16_array(
+        state, request->data, automation_request_value_count(request));
     lua_setfield(state, -2, "values");
 }
 
@@ -1119,30 +1512,23 @@ automation_push_request_common(lua_State *state,
              (unsigned long long)request->cookie);
     automation_push_cookie_number(state, request->cookie);
     lua_setfield(state, -2, "cookie");
-    lua_pushstring(state, cookie_text);
-    lua_setfield(state, -2, "cookie_text");
-    lua_pushinteger(state, request->flags);
-    lua_setfield(state, -2, "flags");
-    lua_pushinteger(state, request->format);
-    lua_setfield(state, -2, "format");
-    lua_pushinteger(state, request->slave_id);
-    lua_setfield(state, -2, "slave_id");
-    lua_pushinteger(state, request->function);
-    lua_setfield(state, -2, "function_code");
-    lua_pushinteger(state, request->register_addr + 1);
-    lua_setfield(state, -2, event_style ? "register_address" : "address");
-    lua_pushinteger(state, request->register_count);
-    lua_setfield(state, -2, event_style ? "register_count" : "count");
+    automation_set_string_field(state, "cookie_text", cookie_text);
+    automation_set_integer_field(state, "flags", request->flags);
+    automation_set_integer_field(state, "format", request->format);
+    automation_set_integer_field(state, "slave_id", request->slave_id);
+    automation_set_integer_field(state, "function_code", request->function);
+    automation_set_integer_field(state,
+                                 event_style ? "register_address" : "address",
+                                 request->register_addr + 1);
+    automation_set_integer_field(state,
+                                 event_style ? "register_count" : "count",
+                                 request->register_count);
     if (request->format == 1) {
-        lua_pushstring(state, request->serial_id);
-        lua_setfield(state, -2, "serial_id");
+        automation_set_string_field(state, "serial_id", request->serial_id);
     } else {
-        lua_pushinteger(state, request->ip_type);
-        lua_setfield(state, -2, "ip_type");
-        lua_pushstring(state, request->ip);
-        lua_setfield(state, -2, "ip");
-        lua_pushstring(state, request->port);
-        lua_setfield(state, -2, "port");
+        automation_set_integer_field(state, "ip_type", request->ip_type);
+        automation_set_string_field(state, "ip", request->ip);
+        automation_set_string_field(state, "port", request->port);
     }
     automation_push_request_values(state, request);
 }
@@ -1199,69 +1585,41 @@ automation_request_from_table(lua_State *state, int index, request_t *request) {
         lua_pop(state, 1);
         return -1;
     }
-    for (size_t i = 0; i < count; i++) {
-        lua_rawgeti(state, -1, (int)i + 1);
-        lua_Integer value;
-        if (automation_get_integer(state, -1, 0, UINT16_MAX, &value) != 0 ||
-            ((request->function == 1 || request->function == 2 ||
-              request->function == 15) &&
-             value > 1)) {
-            lua_pop(state, 2);
-            return -1;
-        }
+    lua_Integer max_value = (request->function == 1 || request->function == 2 ||
+                             request->function == 15)
+                                ? 1
+                                : UINT16_MAX;
+    if (automation_table_to_u16(state, -1, request->data, count, max_value) !=
+        0) {
         lua_pop(state, 1);
-        request->data[i] = (uint16_t)value;
+        return -1;
     }
     lua_pop(state, 1);
     return 0;
 }
 
 static const char *
-automation_handler_for_function(uint8_t function) {
-    switch (function) {
-    case 1:
-        return "on_before_read_coils";
-    case 2:
-        return "on_before_read_discrete_inputs";
-    case 3:
-        return "on_before_read_registers";
-    case 4:
-        return "on_before_read_input_registers";
-    case 5:
-        return "on_before_write_coil";
-    case 6:
-        return "on_before_write_register";
-    case 15:
-        return "on_before_write_coils";
-    case 16:
-        return "on_before_write_registers";
-    default:
-        return NULL;
+automation_function_handler(uint8_t function, int after) {
+    static const struct {
+        uint8_t function;
+        const char *before;
+        const char *after;
+    } handlers[] = {
+        {1, "on_before_read_coils", "on_after_read_coils"},
+        {2, "on_before_read_discrete_inputs", "on_after_read_discrete_inputs"},
+        {3, "on_before_read_registers", "on_after_read_registers"},
+        {4, "on_before_read_input_registers", "on_after_read_input_registers"},
+        {5, "on_before_write_coil", "on_after_write_coil"},
+        {6, "on_before_write_register", "on_after_write_register"},
+        {15, "on_before_write_coils", "on_after_write_coils"},
+        {16, "on_before_write_registers", "on_after_write_registers"},
+    };
+    for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); i++) {
+        if (handlers[i].function == function) {
+            return after ? handlers[i].after : handlers[i].before;
+        }
     }
-}
-
-static const char *
-automation_after_handler_for_function(uint8_t function) {
-    switch (function) {
-    case 1:
-        return "on_after_read_coils";
-    case 2:
-        return "on_after_read_discrete_inputs";
-    case 3:
-        return "on_after_read_registers";
-    case 4:
-        return "on_after_read_input_registers";
-    case 5:
-        return "on_after_write_coil";
-    case 6:
-        return "on_after_write_register";
-    case 15:
-        return "on_after_write_coils";
-    case 16:
-        return "on_after_write_registers";
-    default:
-        return NULL;
-    }
+    return NULL;
 }
 
 typedef struct {
@@ -1276,11 +1634,10 @@ static int
 automation_interceptor_operation(lua_State *state, void *data) {
     automation_interceptor_context_t *context = data;
     int base = lua_gettop(state);
+    int result = 0;
     automation_raw_get_global(state, context->handler);
     if (!lua_isfunction(state, -1)) {
-        lua_settop(state, base);
-        context->result = 0;
-        return 0;
+        goto done;
     }
     automation_push_request(state, context->request);
     lua_pushvalue(state, -1);
@@ -1294,9 +1651,8 @@ automation_interceptor_operation(lua_State *state, void *data) {
                                     context->reason_size,
                                     message != NULL ? message
                                                     : "rejected by automation");
-        lua_settop(state, base);
-        context->result = 1;
-        return 0;
+        result = 1;
+        goto done;
     }
 
     automation_raw_get_field(state, request_index, "cancel");
@@ -1304,21 +1660,21 @@ automation_interceptor_operation(lua_State *state, void *data) {
     if (cancel != NULL) {
         automation_sanitize_cstring(
             context->reason, context->reason_size, cancel);
-        lua_settop(state, base);
-        context->result = 1;
-        return 0;
+        result = 1;
+        goto done;
     }
     lua_pop(state, 1);
 
     request_t updated = *context->request;
     if (automation_request_from_table(state, request_index, &updated) != 0) {
-        lua_settop(state, base);
-        context->result = -1;
-        return 0;
+        result = -1;
+        goto done;
     }
     *context->request = updated;
+
+done:
     lua_settop(state, base);
-    context->result = 0;
+    context->result = result;
     return 0;
 }
 
@@ -1402,10 +1758,13 @@ automation_update_response_timeout(modbus_t *ctx, unsigned int timeout_ms) {
     if (timeout_ms == 0) {
         return -1;
     }
-    return modbus_set_response_timeout(
-               ctx, timeout_ms / 1000U, (timeout_ms % 1000U) * 1000U) == -1
-               ? -1
-               : 0;
+    if (modbus_set_response_timeout(
+            ctx, timeout_ms / 1000U, (timeout_ms % 1000U) * 1000U) == -1) {
+        return -1;
+    }
+    // Bound partial reads by the same overall deadline rather than resetting a
+    // fixed per-byte timeout for every chunk.
+    return modbus_set_byte_timeout(ctx, 0, 0) == -1 ? -1 : 0;
 }
 
 static int
@@ -1447,6 +1806,52 @@ automation_release_modbus(const request_t *request,
     request_transport_unlock(request);
 }
 
+static const config_t *
+automation_effective_config(void) {
+    return active_config != NULL ? active_config : automation_config;
+}
+
+static int
+automation_filter_and_pin_request(const config_t *config,
+                                  request_t *request,
+                                  int copy_serial_pin) {
+    if (config == NULL) {
+        return -1;
+    }
+    request_t filter_request = *request;
+    filter_request.register_addr++;
+    if (filter_match(config->head, &filter_request) != 0) {
+        return -1;
+    }
+    // Keep only the numeric target selected by the matching hostname filter;
+    // never fall back to re-resolving the user-supplied hostname here.
+    if (request->format == 0) {
+        if (request->ip_type == IP_TYPE_HOSTNAME &&
+            filter_request.resolved_ip[0] == '\0') {
+            return -1;
+        }
+    } else if (!copy_serial_pin) {
+        return 0;
+    }
+    memcpy(request->resolved_ip,
+           filter_request.resolved_ip,
+           sizeof(request->resolved_ip));
+    request->resolved_ip_type = filter_request.resolved_ip_type;
+    return 0;
+}
+
+static int
+automation_configure_modbus(modbus_t *ctx,
+                            const request_t *request,
+                            unsigned int timeout_ms) {
+    if (ctx == NULL || request_is_shutting_down() ||
+        modbus_set_slave(ctx, request->slave_id) == -1 ||
+        automation_update_response_timeout(ctx, timeout_ms) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
 static modbus_t *
 automation_open_modbus(request_t *request,
                        unsigned int timeout_ms,
@@ -1458,25 +1863,9 @@ automation_open_modbus(request_t *request,
     if (request_is_shutting_down()) {
         return NULL;
     }
-    request_t filter_request = *request;
-    filter_request.register_addr++;
-    const config_t *config =
-        active_config != NULL ? active_config : automation_config;
-    if (config == NULL || filter_match(config->head, &filter_request) != 0) {
+    if (automation_filter_and_pin_request(
+            automation_effective_config(), request, 0) != 0) {
         return NULL;
-    }
-
-    // Keep only the numeric target selected by the matching hostname filter;
-    // never fall back to re-resolving the user-supplied hostname here.
-    if (request->format == 0) {
-        if (request->ip_type == IP_TYPE_HOSTNAME &&
-            filter_request.resolved_ip[0] == '\0') {
-            return NULL;
-        }
-        memcpy(request->resolved_ip,
-               filter_request.resolved_ip,
-               sizeof(request->resolved_ip));
-        request->resolved_ip_type = filter_request.resolved_ip_type;
     }
 
     // Bound the transport lock wait by the callback deadline and request
@@ -1498,33 +1887,28 @@ automation_open_modbus(request_t *request,
     }
 
     modbus_t *ctx = NULL;
+    int close_ctx = 0;
     if (request->format == 0) {
         const char *target = request->resolved_ip[0] != '\0'
                                  ? request->resolved_ip
                                  : request->ip;
         ctx = modbus_new_tcp_pi(target, request->port);
-        if (ctx == NULL || request_is_shutting_down() ||
-            modbus_set_slave(ctx, request->slave_id) == -1 ||
-            automation_update_response_timeout(ctx, timeout_ms) != 0) {
-            automation_release_modbus(request, ctx, serial_lock_fd, 0);
-            return NULL;
+        if (automation_configure_modbus(ctx, request, timeout_ms) != 0) {
+            goto cleanup;
         }
     } else {
         int64_t now_ms = 0;
         if (automation_now_ms(&now_ms) != 0) {
-            automation_release_modbus(request, NULL, serial_lock_fd, 0);
-            return NULL;
+            goto cleanup;
         }
         int64_t lock_deadline_ms = lock_start_ms + (int64_t)lock_timeout_ms;
         if (now_ms >= lock_deadline_ms) {
-            automation_release_modbus(request, NULL, serial_lock_fd, 0);
-            return NULL;
+            goto cleanup;
         }
         int64_t remaining_lock_ms = lock_deadline_ms - now_ms;
         unsigned int serial_timeout_ms = 0;
         if (automation_deadline_remaining_ms(&serial_timeout_ms) != 0) {
-            automation_release_modbus(request, NULL, serial_lock_fd, 0);
-            return NULL;
+            goto cleanup;
         }
         if (remaining_lock_ms < (int64_t)serial_timeout_ms) {
             serial_timeout_ms = (unsigned int)remaining_lock_ms;
@@ -1538,33 +1922,31 @@ automation_open_modbus(request_t *request,
                                        serial_lock_fd,
                                        failure_reason,
                                        sizeof(failure_reason)) != 0) {
-            automation_release_modbus(request, NULL, serial_lock_fd, 0);
-            return NULL;
+            goto cleanup;
         }
         char serial_path[64];
         if (request_serial_device_locked_path(
                 *serial_lock_fd, serial_path, sizeof(serial_path)) != 0) {
-            automation_release_modbus(request, NULL, serial_lock_fd, 0);
-            return NULL;
+            goto cleanup;
         }
         ctx = automation_modbus_new_rtu(request, serial_path);
-        if (ctx == NULL || request_is_shutting_down() ||
-            modbus_set_slave(ctx, request->slave_id) == -1 ||
-            automation_update_response_timeout(ctx, timeout_ms) != 0) {
-            automation_release_modbus(request, ctx, serial_lock_fd, 0);
-            return NULL;
+        if (automation_configure_modbus(ctx, request, timeout_ms) != 0) {
+            goto cleanup;
         }
     }
     if (modbus_connect(ctx) == -1) {
-        automation_release_modbus(request, ctx, serial_lock_fd, 0);
-        return NULL;
+        goto cleanup;
     }
+    close_ctx = 1;
     if (request_is_shutting_down() ||
         automation_update_response_timeout(ctx, timeout_ms) != 0) {
-        automation_release_modbus(request, ctx, serial_lock_fd, 1);
-        return NULL;
+        goto cleanup;
     }
     return ctx;
+
+cleanup:
+    automation_release_modbus(request, ctx, serial_lock_fd, close_ctx);
+    return NULL;
 }
 
 static void
@@ -1572,6 +1954,53 @@ automation_close_modbus(const request_t *request,
                         modbus_t *ctx,
                         int *serial_lock_fd) {
     automation_release_modbus(request, ctx, serial_lock_fd, 1);
+}
+
+static int
+automation_open_auxiliary_modbus(lua_State *state,
+                                 request_t *request,
+                                 const char *blocked_message,
+                                 modbus_t **ctx_out,
+                                 int *serial_lock_fd_out) {
+    unsigned int timeout_ms = 0;
+    if (automation_helper_timeout_ms(request->timeout, &timeout_ms) != 0) {
+        return automation_push_error(
+            state, "automation callback time budget exceeded");
+    }
+    if (automation_consume_submission_quota() != 0) {
+        return automation_push_error(state, "submission quota exceeded");
+    }
+    int serial_lock_fd = -1;
+    modbus_t *ctx =
+        automation_open_modbus(request, timeout_ms, &serial_lock_fd);
+    if (ctx == NULL) {
+        return automation_push_error(state, blocked_message);
+    }
+    *ctx_out = ctx;
+    *serial_lock_fd_out = serial_lock_fd;
+    return 0;
+}
+
+static int
+automation_finalize_auxiliary_modbus(lua_State *state,
+                                     const request_t *request,
+                                     modbus_t *ctx,
+                                     int *serial_lock_fd,
+                                     int result) {
+    const char *error_message = NULL;
+    if (result != request->register_count) {
+        error_message = result == -1 ? modbus_strerror(errno)
+                                     : "incomplete Modbus response";
+    } else {
+        unsigned int remaining_ms = 0;
+        if (request_is_shutting_down() ||
+            automation_deadline_remaining_ms(&remaining_ms) != 0) {
+            error_message = "automation callback time budget exceeded";
+        }
+    }
+    automation_close_modbus(request, ctx, serial_lock_fd);
+    return error_message != NULL ? automation_push_error(state, error_message)
+                                 : 0;
 }
 
 static int
@@ -1591,48 +2020,27 @@ lua_gateway_read_registers(lua_State *state) {
     request.function = 3;
     request.register_addr = (uint32_t)address - 1;
     request.register_count = (uint16_t)count;
-    unsigned int timeout_ms = 0;
-    if (automation_helper_timeout_ms(request.timeout, &timeout_ms) != 0) {
-        return automation_push_error(
-            state, "automation callback time budget exceeded");
-    }
-    if (automation_consume_submission_quota() != 0) {
-        return automation_push_error(state, "submission quota exceeded");
-    }
+    modbus_t *ctx = NULL;
     int serial_lock_fd = -1;
-    modbus_t *ctx =
-        automation_open_modbus(&request, timeout_ms, &serial_lock_fd);
-    if (ctx == NULL) {
-        lua_pushnil(state);
-        lua_pushstring(state,
-                       "auxiliary read was blocked or could not connect");
-        return 2;
+    int open_error = automation_open_auxiliary_modbus(
+        state,
+        &request,
+        "auxiliary read was blocked or could not connect",
+        &ctx,
+        &serial_lock_fd);
+    if (open_error != 0) {
+        return open_error;
     }
 
     uint16_t values[125];
     int result = automation_modbus_read_registers(
         ctx, (int)request.register_addr, request.register_count, values);
-    if (result != request.register_count) {
-        const char *message = result == -1 ? modbus_strerror(errno)
-                                           : "incomplete Modbus response";
-        automation_close_modbus(&request, ctx, &serial_lock_fd);
-        lua_pushnil(state);
-        lua_pushstring(state, message);
-        return 2;
+    int finalize_error = automation_finalize_auxiliary_modbus(
+        state, &request, ctx, &serial_lock_fd, result);
+    if (finalize_error != 0) {
+        return finalize_error;
     }
-    unsigned int remaining_ms = 0;
-    if (request_is_shutting_down() ||
-        automation_deadline_remaining_ms(&remaining_ms) != 0) {
-        automation_close_modbus(&request, ctx, &serial_lock_fd);
-        return automation_push_error(
-            state, "automation callback time budget exceeded");
-    }
-    automation_close_modbus(&request, ctx, &serial_lock_fd);
-    lua_newtable(state);
-    for (int i = 0; i < result; i++) {
-        lua_pushinteger(state, values[i]);
-        lua_rawseti(state, -2, i + 1);
-    }
+    automation_push_u16_array(state, values, (uint16_t)result);
     return 1;
 }
 
@@ -1657,51 +2065,29 @@ lua_gateway_write_registers(lua_State *state) {
     request.function = 16;
     request.register_addr = (uint32_t)address - 1;
     request.register_count = (uint16_t)count;
-    for (size_t i = 0; i < count; i++) {
-        lua_rawgeti(state, 2, (int)i + 1);
-        lua_Integer value;
-        if (automation_get_integer(state, -1, 0, UINT16_MAX, &value) != 0) {
-            return luaL_error(state, "write values must be integers");
-        }
-        lua_pop(state, 1);
-        request.data[i] = (uint16_t)value;
+    if (automation_table_to_u16(state, 2, request.data, count, UINT16_MAX) !=
+        0) {
+        return luaL_error(state, "write values must be integers");
     }
 
-    unsigned int timeout_ms = 0;
-    if (automation_helper_timeout_ms(request.timeout, &timeout_ms) != 0) {
-        return automation_push_error(
-            state, "automation callback time budget exceeded");
-    }
-    if (automation_consume_submission_quota() != 0) {
-        return automation_push_error(state, "submission quota exceeded");
-    }
+    modbus_t *ctx = NULL;
     int serial_lock_fd = -1;
-    modbus_t *ctx =
-        automation_open_modbus(&request, timeout_ms, &serial_lock_fd);
-    if (ctx == NULL) {
-        lua_pushnil(state);
-        lua_pushstring(state,
-                       "auxiliary write was blocked or could not connect");
-        return 2;
+    int open_error = automation_open_auxiliary_modbus(
+        state,
+        &request,
+        "auxiliary write was blocked or could not connect",
+        &ctx,
+        &serial_lock_fd);
+    if (open_error != 0) {
+        return open_error;
     }
     int result = modbus_write_registers(
         ctx, (int)request.register_addr, request.register_count, request.data);
-    if (result != request.register_count) {
-        const char *message = result == -1 ? modbus_strerror(errno)
-                                           : "incomplete Modbus response";
-        automation_close_modbus(&request, ctx, &serial_lock_fd);
-        lua_pushnil(state);
-        lua_pushstring(state, message);
-        return 2;
+    int finalize_error = automation_finalize_auxiliary_modbus(
+        state, &request, ctx, &serial_lock_fd, result);
+    if (finalize_error != 0) {
+        return finalize_error;
     }
-    unsigned int remaining_ms = 0;
-    if (request_is_shutting_down() ||
-        automation_deadline_remaining_ms(&remaining_ms) != 0) {
-        automation_close_modbus(&request, ctx, &serial_lock_fd);
-        return automation_push_error(
-            state, "automation callback time budget exceeded");
-    }
-    automation_close_modbus(&request, ctx, &serial_lock_fd);
     lua_pushboolean(state, 1);
     return 1;
 }
@@ -1785,16 +2171,8 @@ lua_gateway_submit_write_to(lua_State *state) {
     }
 
     uint16_t values[123];
-    for (size_t i = 0; i < count; i++) {
-        lua_rawgeti(state, 3, (int)i + 1);
-        lua_Integer value;
-        int valid = automation_get_integer(state, -1, 0, UINT16_MAX, &value);
-        lua_pop(state, 1);
-        if (valid != 0) {
-            return automation_push_error(state,
-                                         "write values must be integers");
-        }
-        values[i] = (uint16_t)value;
+    if (automation_table_to_u16(state, 3, values, count, UINT16_MAX) != 0) {
+        return automation_push_error(state, "write values must be integers");
     }
 
     request_t request;
@@ -1815,24 +2193,11 @@ lua_gateway_submit_write_to(lua_State *state) {
     request.response_qos = 0;
     request.response_retain = 0;
 
-    const config_t *config =
-        active_config != NULL ? active_config : automation_config;
-    request_t filter_request = request;
-    filter_request.register_addr++;
+    const config_t *config = automation_effective_config();
     if (config == NULL || request_validate_modbus(&request, 0) != 0 ||
-        filter_match(config->head, &filter_request) != 0) {
+        automation_filter_and_pin_request(config, &request, 1) != 0) {
         return automation_push_error(state, "auxiliary write was blocked");
     }
-    if (request.format == 0 && request.ip_type == IP_TYPE_HOSTNAME &&
-        filter_request.resolved_ip[0] == '\0') {
-        return automation_push_error(state, "auxiliary write was blocked");
-    }
-    // Carry the pinned numeric target selected by the filter into the queued
-    // request so the worker never re-resolves the original hostname.
-    request.resolved_ip_type = filter_request.resolved_ip_type;
-    memcpy(request.resolved_ip,
-           filter_request.resolved_ip,
-           sizeof(request.resolved_ip));
     if (request_is_shutting_down()) {
         return automation_push_error(state, "gateway is shutting down");
     }
@@ -1846,7 +2211,7 @@ lua_gateway_submit_write_to(lua_State *state) {
     }
     *submitted = request;
     pthread_mutex_lock(&event_queue_mutex);
-    if (internal_event_queue_count + internal_submissions_outstanding >=
+    if (internal_event_queue.count + internal_submissions_outstanding >=
         AUTOMATION_MAX_PENDING_INTERNAL_RESULTS) {
         pthread_mutex_unlock(&event_queue_mutex);
         free(submitted);
@@ -1890,33 +2255,90 @@ lua_automation_setmetatable(lua_State *state) {
     return 1;
 }
 
+typedef struct {
+    const char *name;
+    const char *registry_key;
+    lua_CFunction wrapper;
+} automation_wrapper_binding_t;
+
+static void
+automation_wrap_functions(lua_State *state,
+                          int table_index,
+                          const automation_wrapper_binding_t *bindings,
+                          size_t count) {
+    int table = automation_abs_index(state, table_index);
+    for (size_t i = 0; i < count; i++) {
+        lua_pushstring(state, bindings[i].name);
+        lua_rawget(state, table);
+        if (bindings[i].registry_key != NULL && lua_isfunction(state, -1)) {
+            automation_registry_set(state, bindings[i].registry_key, -1);
+        }
+        lua_pop(state, 1);
+        lua_pushstring(state, bindings[i].name);
+        lua_pushcfunction(state, bindings[i].wrapper);
+        lua_rawset(state, table);
+    }
+}
+
+static void
+automation_disable_functions(lua_State *state,
+                             int table_index,
+                             const char *const *names,
+                             size_t count) {
+    int table = automation_abs_index(state, table_index);
+    for (size_t i = 0; i < count; i++) {
+        lua_pushstring(state, names[i]);
+        lua_pushnil(state);
+        lua_rawset(state, table);
+    }
+}
+
+static void
+automation_harden_library(lua_State *state,
+                          const char *name,
+                          const char *const *disabled,
+                          size_t disabled_count,
+                          const automation_wrapper_binding_t *bindings,
+                          size_t binding_count) {
+    automation_raw_get_global(state, name);
+    if (lua_istable(state, -1)) {
+        automation_disable_functions(state, -1, disabled, disabled_count);
+        automation_wrap_functions(state, -1, bindings, binding_count);
+    }
+    lua_pop(state, 1);
+}
+
 static int
 automation_setup_environment(lua_State *state, void *data) {
     (void)data;
-    automation_lua_requiref(state, "_G", luaopen_base, 1);
-    lua_pop(state, 1);
-    automation_lua_requiref(state, "string", luaopen_string, 1);
-    lua_pop(state, 1);
-    automation_lua_requiref(state, "table", luaopen_table, 1);
-    lua_pop(state, 1);
+    static const struct {
+        const char *name;
+        lua_CFunction open_function;
+    } libraries[] = {
+        {"_G", luaopen_base},
+        {"string", luaopen_string},
+        {"table", luaopen_table},
+    };
+    for (size_t i = 0; i < sizeof(libraries) / sizeof(libraries[0]); i++) {
+        automation_lua_requiref(
+            state, libraries[i].name, libraries[i].open_function, 1);
+        lua_pop(state, 1);
+    }
 
     automation_push_global_table(state);
-    lua_pushstring(state, "setmetatable");
-    lua_rawget(state, -2);
-    if (lua_isfunction(state, -1)) {
-        automation_registry_set(state, AUTOMATION_REGISTRY_SETMETATABLE, -1);
-    }
-    lua_pop(state, 1);
-    lua_pushstring(state, "setmetatable");
-    lua_pushcfunction(state, lua_automation_setmetatable);
-    lua_rawset(state, -3);
-
-    lua_pushstring(state, "pcall");
-    lua_pushcfunction(state, lua_automation_pcall);
-    lua_rawset(state, -3);
-    lua_pushstring(state, "xpcall");
-    lua_pushcfunction(state, lua_automation_xpcall);
-    lua_rawset(state, -3);
+    static const automation_wrapper_binding_t core_bindings[] = {
+        {"setmetatable",
+         AUTOMATION_REGISTRY_SETMETATABLE,
+         lua_automation_setmetatable},
+        {"tostring", AUTOMATION_REGISTRY_TOSTRING, lua_automation_tostring},
+        {"tonumber", AUTOMATION_REGISTRY_TONUMBER, lua_automation_tonumber},
+        {"pcall", NULL, lua_automation_pcall},
+        {"xpcall", NULL, lua_automation_xpcall},
+    };
+    automation_wrap_functions(state,
+                              -1,
+                              core_bindings,
+                              sizeof(core_bindings) / sizeof(core_bindings[0]));
 
     const char *disabled_globals[] = {"dofile",
                                       "loadfile",
@@ -1930,103 +2352,94 @@ automation_setup_environment(lua_State *state, void *data) {
                                       "gcinfo",
                                       "module",
                                       "print",
-                                      "warn"};
-    for (size_t i = 0;
-         i < sizeof(disabled_globals) / sizeof(disabled_globals[0]);
-         i++) {
-        lua_pushstring(state, disabled_globals[i]);
-        lua_pushnil(state);
-        lua_rawset(state, -3);
-    }
+                                      "warn",
+                                      "unpack"};
+    automation_disable_functions(state,
+                                 -1,
+                                 disabled_globals,
+                                 sizeof(disabled_globals) /
+                                     sizeof(disabled_globals[0]));
     lua_pop(state, 1);
 
-    automation_raw_get_global(state, "string");
-    if (lua_istable(state, -1)) {
-        // Pattern matching runs in C without instruction hooks; catastrophic
-        // backtracking or huge captures can exhaust the callback budget.
-        lua_pushstring(state, "dump");
-        lua_pushnil(state);
-        lua_rawset(state, -3);
-        // Binary packing runs in C without instruction hooks and can consume
-        // CPU/memory outside the callback accounting; pattern matching has the
-        // same issue.
-        const char *disabled_string_functions[] = {"find",
-                                                   "match",
-                                                   "gmatch",
-                                                   "gsub",
-                                                   "gfind",
-                                                   "pack",
-                                                   "packsize",
-                                                   "unpack"};
-        for (size_t i = 0; i < sizeof(disabled_string_functions) /
-                                   sizeof(disabled_string_functions[0]);
-             i++) {
-            lua_pushstring(state, disabled_string_functions[i]);
-            lua_pushnil(state);
-            lua_rawset(state, -3);
-        }
-        lua_pushstring(state, "rep");
-        lua_rawget(state, -2);
-        if (lua_isfunction(state, -1)) {
-            automation_registry_set(state, AUTOMATION_REGISTRY_STRING_REP, -1);
-        }
-        lua_pop(state, 1);
-        lua_pushstring(state, "rep");
-        lua_pushcfunction(state, lua_automation_string_rep);
-        lua_rawset(state, -3);
-    }
-    lua_pop(state, 1);
+    // Pattern matching and binary packing run in C without instruction
+    // hooks, so disable them before wrapping safe string helpers.
+    const char *disabled_string_functions[] = {"dump",
+                                               "find",
+                                               "match",
+                                               "gmatch",
+                                               "gsub",
+                                               "gfind",
+                                               "pack",
+                                               "packsize",
+                                               "unpack"};
+    static const automation_wrapper_binding_t string_functions[] = {
+        {"rep", AUTOMATION_REGISTRY_STRING_REP, lua_automation_string_rep},
+        {"lower",
+         AUTOMATION_REGISTRY_STRING_LOWER,
+         lua_automation_string_lower},
+        {"upper",
+         AUTOMATION_REGISTRY_STRING_UPPER,
+         lua_automation_string_upper},
+        {"sub", AUTOMATION_REGISTRY_STRING_SUB, lua_automation_string_sub},
+        {"reverse",
+         AUTOMATION_REGISTRY_STRING_REVERSE,
+         lua_automation_string_reverse},
+        {"format",
+         AUTOMATION_REGISTRY_STRING_FORMAT,
+         lua_automation_string_format},
+        {"byte", AUTOMATION_REGISTRY_STRING_BYTE, lua_automation_string_byte},
+        {"char", AUTOMATION_REGISTRY_STRING_CHAR, lua_automation_string_char},
+    };
+    automation_harden_library(state,
+                              "string",
+                              disabled_string_functions,
+                              sizeof(disabled_string_functions) /
+                                  sizeof(disabled_string_functions[0]),
+                              string_functions,
+                              sizeof(string_functions) /
+                                  sizeof(string_functions[0]));
 
-    automation_raw_get_global(state, "table");
-    if (lua_istable(state, -1)) {
-        // table.move is a bulk C loop that cannot be interrupted by hooks.
-        lua_pushstring(state, "move");
-        lua_pushnil(state);
-        lua_rawset(state, -3);
-        static const struct {
-            const char *name;
-            const char *registry_key;
-            lua_CFunction wrapper;
-        } table_functions[] = {
-            {"concat",
-             AUTOMATION_REGISTRY_TABLE_CONCAT,
-             lua_automation_table_concat},
-            {"insert",
-             AUTOMATION_REGISTRY_TABLE_INSERT,
-             lua_automation_table_insert},
-            {"remove",
-             AUTOMATION_REGISTRY_TABLE_REMOVE,
-             lua_automation_table_remove},
-            {"sort", AUTOMATION_REGISTRY_TABLE_SORT, lua_automation_table_sort},
-        };
-        for (size_t i = 0;
-             i < sizeof(table_functions) / sizeof(table_functions[0]);
-             i++) {
-            lua_pushstring(state, table_functions[i].name);
-            lua_rawget(state, -2);
-            if (lua_isfunction(state, -1)) {
-                automation_registry_set(
-                    state, table_functions[i].registry_key, -1);
-            }
-            lua_pop(state, 1);
-            lua_pushstring(state, table_functions[i].name);
-            lua_pushcfunction(state, table_functions[i].wrapper);
-            lua_rawset(state, -3);
-        }
-    }
-    lua_pop(state, 1);
+    // table.move is a bulk C loop that cannot be interrupted by hooks.
+    // Lua 5.1/LuaJIT likewise expose table.foreach/foreachi and
+    // maxn/getn/setn; Lua 5.2+ exposes pack/unpack. Disable unwrapped C
+    // helpers so they cannot serve as hook-free callbacks.
+    const char *disabled_table_functions[] = {"move",
+                                              "foreach",
+                                              "foreachi",
+                                              "maxn",
+                                              "getn",
+                                              "setn",
+                                              "pack",
+                                              "unpack"};
+    static const automation_wrapper_binding_t table_functions[] = {
+        {"concat",
+         AUTOMATION_REGISTRY_TABLE_CONCAT,
+         lua_automation_table_concat},
+        {"insert",
+         AUTOMATION_REGISTRY_TABLE_INSERT,
+         lua_automation_table_insert},
+        {"remove",
+         AUTOMATION_REGISTRY_TABLE_REMOVE,
+         lua_automation_table_remove},
+        {"sort", AUTOMATION_REGISTRY_TABLE_SORT, lua_automation_table_sort},
+    };
+    automation_harden_library(
+        state,
+        "table",
+        disabled_table_functions,
+        sizeof(disabled_table_functions) / sizeof(disabled_table_functions[0]),
+        table_functions,
+        sizeof(table_functions) / sizeof(table_functions[0]));
 
     lua_newtable(state);
-    lua_pushcfunction(state, lua_gateway_log);
-    lua_setfield(state, -2, "log");
-    lua_pushcfunction(state, lua_gateway_now_ms);
-    lua_setfield(state, -2, "now_ms");
-    lua_pushcfunction(state, lua_gateway_read_registers);
-    lua_setfield(state, -2, "read_registers");
-    lua_pushcfunction(state, lua_gateway_write_registers);
-    lua_setfield(state, -2, "write_registers");
-    lua_pushcfunction(state, lua_gateway_submit_write_to);
-    lua_setfield(state, -2, "submit_write_to");
+    automation_set_cfunction_field(state, "log", lua_gateway_log);
+    automation_set_cfunction_field(state, "now_ms", lua_gateway_now_ms);
+    automation_set_cfunction_field(
+        state, "read_registers", lua_gateway_read_registers);
+    automation_set_cfunction_field(
+        state, "write_registers", lua_gateway_write_registers);
+    automation_set_cfunction_field(
+        state, "submit_write_to", lua_gateway_submit_write_to);
     automation_set_raw_global(state, "gateway", -1);
     lua_pop(state, 1);
     return 0;
@@ -2040,28 +2453,28 @@ typedef struct {
 static int
 automation_load_script_operation(lua_State *state, void *data) {
     automation_script_context_t *script = data;
+    script->loaded = 0;
     // Open once so the type/size check and the loaded bytes refer to the same
-    // file description. O_NONBLOCK keeps a FIFO path from blocking at open.
-    int fd = open(script->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    // file description. O_NONBLOCK keeps a FIFO path from blocking at open,
+    // and O_NOFOLLOW rejects a symlink swapped in after configuration parsing.
+    int fd = open(script->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) {
-        script->loaded = 0;
         return 0;
     }
+
+    char *buffer = NULL;
+    int load_status = LUA_OK;
+    size_t length = 0;
     struct stat info;
     if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
         info.st_size > (off_t)AUTOMATION_SCRIPT_SIZE_LIMIT) {
-        close(fd);
-        script->loaded = 0;
-        return 0;
+        goto cleanup;
     }
     size_t capacity = (size_t)AUTOMATION_SCRIPT_SIZE_LIMIT + 1;
-    char *buffer = malloc(capacity);
+    buffer = malloc(capacity);
     if (buffer == NULL) {
-        close(fd);
-        script->loaded = 0;
-        return 0;
+        goto cleanup;
     }
-    size_t length = 0;
     int read_error = 0;
     while (length < capacity) {
         ssize_t received = read(fd, buffer + length, capacity - length);
@@ -2077,10 +2490,9 @@ automation_load_script_operation(lua_State *state, void *data) {
         }
     }
     close(fd);
+    fd = -1;
     if (read_error != 0 || length > AUTOMATION_SCRIPT_SIZE_LIMIT) {
-        free(buffer);
-        script->loaded = 0;
-        return 0;
+        goto cleanup;
     }
     size_t offset = 0;
     if (length > 0 && buffer[0] == '#') {
@@ -2092,25 +2504,29 @@ automation_load_script_operation(lua_State *state, void *data) {
         }
     }
     if (offset < length && (unsigned char)buffer[offset] == 0x1b) {
-        free(buffer);
-        script->loaded = 0;
-        return 0;
+        goto cleanup;
     }
 #if LUA_VERSION_NUM >= 502
-    int load_status = luaL_loadbufferx(
+    load_status = luaL_loadbufferx(
         state, buffer + offset, length - offset, script->path, "t");
 #else
-    int load_status =
+    load_status =
         luaL_loadbuffer(state, buffer + offset, length - offset, script->path);
 #endif
-    free(buffer);
     if (load_status != LUA_OK) {
         lua_pop(state, 1);
-        script->loaded = 0;
-        return 0;
+        goto cleanup;
     }
+    free(buffer);
+    buffer = NULL;
     script->loaded = 1;
     lua_call(state, 0, 0);
+
+cleanup:
+    if (fd >= 0) {
+        close(fd);
+    }
+    free(buffer);
     return 0;
 }
 
@@ -2135,17 +2551,14 @@ automation_emit_operation(lua_State *state, void *data) {
     }
 
     lua_newtable(state);
-    lua_pushstring(state, event->event);
-    lua_setfield(state, -2, "name");
+    automation_set_string_field(state, "name", event->event);
     automation_push_timestamp(state, event->timestamp_ms);
     lua_setfield(state, -2, "timestamp_ms");
     if (event->reason != NULL) {
-        lua_pushstring(state, event->reason);
-        lua_setfield(state, -2, "reason");
+        automation_set_string_field(state, "reason", event->reason);
     }
     if (event->error != 0) {
-        lua_pushinteger(state, event->error);
-        lua_setfield(state, -2, "error");
+        automation_set_integer_field(state, "error", event->error);
     }
     if (event->request != NULL) {
         automation_push_request_common(state, event->request, 1);
@@ -2189,6 +2602,34 @@ automation_emit(const char *handler,
         "automation callback failed", automation_emit_operation, &context, 0);
 }
 
+static int
+automation_run_hook_chain(const char *const handlers[],
+                          size_t handler_count,
+                          const config_t *config,
+                          request_t *request,
+                          char *reason,
+                          size_t reason_size) {
+    const config_t *previous_config = active_config;
+    const request_t *previous_request = active_request;
+    active_config = config;
+    active_request = request;
+
+    int result = 0;
+    for (size_t i = 0; i < handler_count; i++) {
+        if (handlers[i] == NULL) {
+            continue;
+        }
+        result = automation_call_interceptor(
+            handlers[i], request, reason, reason_size);
+        if (result != 0) {
+            break;
+        }
+    }
+    active_config = previous_config;
+    active_request = previous_request;
+    return result;
+}
+
 int
 automation_intercept_request(const config_t *config,
                              request_t *request,
@@ -2199,34 +2640,23 @@ automation_intercept_request(const config_t *config,
     }
 
     if (automation_begin_budget_chain() != 0) {
-        flog(NULL, "automation interceptor failed: clock unavailable\n");
+        automation_log_limited(
+            "automation interceptor failed: clock unavailable\n");
         return -1;
     }
     const char *phase =
         request->function <= 4 ? "on_before_read" : "on_before_write";
-    const char *specific = automation_handler_for_function(request->function);
+    const char *specific = automation_function_handler(request->function, 0);
     const char *handlers[] = {"on_before_request", phase, specific};
-    const config_t *previous_config = active_config;
-    const request_t *previous_request = active_request;
-    active_config = config;
-    active_request = request;
-    for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); i++) {
-        if (handlers[i] == NULL) {
-            continue;
-        }
-        int result = automation_call_interceptor(
-            handlers[i], request, reason, reason_size);
-        if (result != 0) {
-            active_config = previous_config;
-            active_request = previous_request;
-            automation_end_budget_chain();
-            return result;
-        }
-    }
-    active_config = previous_config;
-    active_request = previous_request;
+    int result =
+        automation_run_hook_chain(handlers,
+                                  sizeof(handlers) / sizeof(handlers[0]),
+                                  config,
+                                  request,
+                                  reason,
+                                  reason_size);
     automation_end_budget_chain();
-    return 0;
+    return result;
 }
 
 int
@@ -2235,7 +2665,6 @@ automation_init(const char *script_path) {
     last_timer_ms = 0;
     memset(targets, 0, sizeof(targets));
     next_target_id = 1;
-    automation_reset_global_log_limiter();
 
     if (script_path == NULL || script_path[0] == '\0') {
         return 0;
@@ -2293,11 +2722,8 @@ automation_shutdown(void) {
     instruction_exhausted = 0;
     deadline_exhausted = 0;
     callback_deadline_ms = 0;
-    callback_log_lines = 0;
-    callback_log_bytes = 0;
-    callback_log_quota_notified = 0;
+    automation_reset_callback_quotas();
     automation_reset_global_log_limiter();
-    callback_submissions = 0;
     callback_chain_depth = 0;
     in_internal_write_callback = 0;
     memory_error_pending = 0;
@@ -2367,14 +2793,8 @@ automation_queue_modbus_result(const request_t *request,
              "%s\n",
              request->internal ? "unable to queue internal Modbus result"
                                : "unable to queue Modbus result");
-        if (!request->internal) {
-            mqtt_reply_error(request->mosq,
-                             request->response_topic,
-                             request->cookie,
-                             MQTT_ERROR_MESSAGE,
-                             "unable to queue Modbus result",
-                             request->response_qos,
-                             request->response_retain);
+        if (!request->internal && mqtt_client_is_connected()) {
+            mqtt_reply_request_error(request, "unable to queue Modbus result");
         }
         return;
     }
@@ -2391,78 +2811,52 @@ automation_queue_modbus_result(const request_t *request,
         if (internal_submissions_outstanding > 0) {
             internal_submissions_outstanding--;
         }
-        if (internal_event_queue_count >=
+        if (internal_event_queue.count >=
             AUTOMATION_MAX_PENDING_INTERNAL_RESULTS) {
             pthread_mutex_unlock(&event_queue_mutex);
             free(event);
             flog(NULL, "automation internal event queue full\n");
             return;
         }
-        if (internal_event_queue_tail == NULL) {
-            internal_event_queue_head = event;
-        } else {
-            internal_event_queue_tail->next = event;
-        }
-        internal_event_queue_tail = event;
-        internal_event_queue_count++;
+        automation_event_queue_push_back(&internal_event_queue, event);
         pthread_mutex_unlock(&event_queue_mutex);
         return;
     }
-    if (event_queue_count >= AUTOMATION_MAX_PENDING_RESULTS) {
+    if (event_queue.count >= AUTOMATION_MAX_PENDING_RESULTS) {
         pthread_mutex_unlock(&event_queue_mutex);
         free(event);
         flog(NULL, "automation event queue full\n");
-        mqtt_reply_error(request->mosq,
-                         request->response_topic,
-                         request->cookie,
-                         MQTT_ERROR_MESSAGE,
-                         "automation event queue full",
-                         request->response_qos,
-                         request->response_retain);
+        if (mqtt_client_is_connected()) {
+            mqtt_reply_request_error(request, "automation event queue full");
+        }
         return;
     }
-    if (event_queue_tail == NULL) {
-        event_queue_head = event;
-    } else {
-        event_queue_tail->next = event;
-    }
-    event_queue_tail = event;
-    event_queue_count++;
+    automation_event_queue_push_back(&event_queue, event);
     pthread_mutex_unlock(&event_queue_mutex);
 }
 
 static int
 automation_emit_after_request(request_t *request) {
     if (automation_begin_budget_chain() != 0) {
-        flog(NULL, "automation after-hook failed: clock unavailable\n");
+        automation_log_limited(
+            "automation after-hook failed: clock unavailable\n");
         return -1;
     }
-    int result = 0;
     const char *phase =
         request->function <= 4 ? "on_after_read" : "on_after_write";
-    const char *specific =
-        automation_after_handler_for_function(request->function);
+    const char *specific = automation_function_handler(request->function, 1);
     const char *handlers[] = {"on_after_request", phase, specific};
-    const config_t *previous_config = active_config;
-    const request_t *previous_request = active_request;
-    active_request = request;
-    if (active_config == NULL) {
-        active_config = automation_config;
+    int result =
+        automation_run_hook_chain(handlers,
+                                  sizeof(handlers) / sizeof(handlers[0]),
+                                  automation_effective_config(),
+                                  request,
+                                  NULL,
+                                  0);
+    if (result != 0) {
+        automation_log_limited("automation after-hook rejected result\n");
+        result = -1;
     }
-    for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); i++) {
-        if (handlers[i] == NULL) {
-            continue;
-        }
-        char ignored_reason[1] = {0};
-        if (automation_call_interceptor(
-                handlers[i], request, ignored_reason, sizeof(ignored_reason)) !=
-            0) {
-            flog(NULL, "automation after-hook rejected result\n");
-            result = -1;
-        }
-    }
-    active_config = previous_config;
-    active_request = previous_request;
     automation_end_budget_chain();
     return result;
 }
@@ -2481,49 +2875,68 @@ automation_transform_response(request_t *request) {
 }
 
 static automation_event_t *
-automation_take_internal_event(void) {
+automation_take_event(automation_event_queue_t *queue) {
     pthread_mutex_lock(&event_queue_mutex);
-    automation_event_t *event = internal_event_queue_head;
-    if (event != NULL) {
-        internal_event_queue_head = event->next;
-        if (internal_event_queue_head == NULL) {
-            internal_event_queue_tail = NULL;
-        }
-        internal_event_queue_count--;
-        event->next = NULL;
-    }
+    automation_event_t *event = automation_event_queue_pop_front(queue);
     pthread_mutex_unlock(&event_queue_mutex);
     return event;
 }
 
-static automation_event_t *
-automation_take_external_event(void) {
+static void
+automation_requeue_external_event(automation_event_t *event) {
     pthread_mutex_lock(&event_queue_mutex);
-    automation_event_t *event = event_queue_head;
-    if (event != NULL) {
-        event_queue_head = event->next;
-        if (event_queue_head == NULL) {
-            event_queue_tail = NULL;
-        }
-        event_queue_count--;
-        event->next = NULL;
+    if (event_queue.count >= AUTOMATION_MAX_PENDING_RESULTS) {
+        pthread_mutex_unlock(&event_queue_mutex);
+        free(event);
+        return;
     }
+    automation_event_queue_push_front(&event_queue, event);
     pthread_mutex_unlock(&event_queue_mutex);
-    return event;
 }
 
-int
-automation_dispatch_pending(void) {
+static int
+automation_emit_internal_result(const automation_event_t *event) {
+    int previous_internal_callback = in_internal_write_callback;
+    in_internal_write_callback = 1;
+    int emit_result = automation_emit(
+        "on_internal_write",
+        event->succeeded ? "internal_write_succeeded" : "internal_write_failed",
+        event->succeeded ? NULL
+                         : (event->reason[0] != '\0' ? event->reason : NULL),
+        &event->request,
+        1,
+        0);
+    in_internal_write_callback = previous_internal_callback;
+    return emit_result;
+}
+
+static int
+automation_dispatch_internal(int allow_shutdown) {
     int result = 0;
     pthread_mutex_lock(&event_queue_mutex);
-    size_t pending_internal = internal_event_queue_count;
-    size_t pending_external = event_queue_count;
+    size_t pending_internal = internal_event_queue.count;
+    size_t pending_external = event_queue.count;
     pthread_mutex_unlock(&event_queue_mutex);
 
+    size_t processed = 0;
+    int64_t now_ms = 0;
+    int have_clock = automation_now_ms(&now_ms) == 0;
+    int64_t dispatch_deadline =
+        have_clock ? now_ms + AUTOMATION_CALLBACK_BUDGET_MS : INT64_MAX;
+    int64_t previous_dispatch_deadline = active_dispatch_deadline_ms;
+    active_dispatch_deadline_ms = have_clock ? dispatch_deadline : 0;
     while (pending_internal > 0 || pending_external > 0) {
+        if ((!allow_shutdown && request_is_shutting_down()) ||
+            processed >= AUTOMATION_MAX_EVENTS_PER_DISPATCH) {
+            break;
+        }
+        if (have_clock &&
+            (automation_now_ms(&now_ms) != 0 || now_ms >= dispatch_deadline)) {
+            break;
+        }
         automation_event_t *event = NULL;
         if (pending_internal > 0) {
-            event = automation_take_internal_event();
+            event = automation_take_event(&internal_event_queue);
             if (event != NULL) {
                 pending_internal--;
             } else {
@@ -2531,7 +2944,13 @@ automation_dispatch_pending(void) {
             }
         }
         if (event == NULL && pending_external > 0) {
-            event = automation_take_external_event();
+            if (!mqtt_client_is_connected()) {
+                // Keep result replies queued until the broker connection and
+                // request subscription are usable again, otherwise the publish
+                // would fail and the reply would be lost.
+                break;
+            }
+            event = automation_take_event(&event_queue);
             if (event != NULL) {
                 pending_external--;
             } else {
@@ -2541,79 +2960,62 @@ automation_dispatch_pending(void) {
         if (event == NULL) {
             break;
         }
+        processed++;
 
         if (event->request.internal) {
-            int previous_internal_callback = in_internal_write_callback;
-            in_internal_write_callback = 1;
-            int emit_result = automation_emit(
-                "on_internal_write",
-                event->succeeded ? "internal_write_succeeded"
-                                 : "internal_write_failed",
-                event->succeeded
-                    ? NULL
-                    : (event->reason[0] != '\0' ? event->reason : NULL),
-                &event->request,
-                1,
-                0);
-            in_internal_write_callback = previous_internal_callback;
-            if (emit_result != 0) {
+            if (automation_emit_internal_result(event) != 0) {
                 result = -1;
             }
             free(event);
             continue;
         }
 
+        int failed;
+        const char *failure_reason = NULL;
         if (event->succeeded) {
-            int transform_result =
-                automation_transform_response(&event->request);
-            if (transform_result != 0) {
-                result = -1;
-                mqtt_reply_error(event->request.mosq,
-                                 event->request.response_topic,
-                                 event->request.cookie,
-                                 MQTT_ERROR_MESSAGE,
-                                 "response automation failed",
-                                 event->request.response_qos,
-                                 event->request.response_retain);
-                if (automation_emit("on_modbus_failed",
-                                    "modbus_failed",
-                                    "response automation failed",
-                                    &event->request,
-                                    1,
-                                    0) != 0) {
-                    result = -1;
-                }
-            } else {
-                uint32_t data_len = event->request.function <= 4
-                                        ? event->request.register_count
-                                        : 0;
-                mqtt_reply_ok(event->request.mosq,
-                              event->request.response_topic,
-                              event->request.cookie,
-                              data_len,
-                              event->request.data,
-                              event->request.response_qos,
-                              event->request.response_retain);
-                if (automation_emit("on_modbus_succeeded",
-                                    "modbus_succeeded",
-                                    NULL,
-                                    &event->request,
-                                    1,
-                                    0) != 0) {
-                    result = -1;
+            if (!event->response_transformed) {
+                if (request_is_shutting_down()) {
+                    event->response_transformed = 1;
+                } else {
+                    int transform_result =
+                        automation_transform_response(&event->request);
+                    event->response_transformed = 1;
+                    event->transform_failed = transform_result != 0;
                 }
             }
+            if (event->transform_failed) {
+                result = -1;
+                failure_reason = "response automation failed";
+            }
+            failed = event->transform_failed;
         } else {
-            mqtt_reply_error(event->request.mosq,
-                             event->request.response_topic,
-                             event->request.cookie,
-                             MQTT_ERROR_MESSAGE,
-                             event->reason[0] != '\0' ? event->reason : NULL,
-                             event->request.response_qos,
-                             event->request.response_retain);
-            if (automation_emit("on_modbus_failed",
-                                "modbus_failed",
-                                event->reason[0] != '\0' ? event->reason : NULL,
+            failed = 1;
+            if (event->reason[0] != '\0') {
+                failure_reason = event->reason;
+            }
+        }
+
+        int publish_rc =
+            failed ? mqtt_reply_request_error(&event->request, failure_reason)
+                   : mqtt_reply_request_ok(&event->request);
+        if (mqtt_client_publish_retryable(publish_rc)) {
+            mqtt_client_set_connected(false);
+            mqtt_client_request_reconnect();
+            automation_requeue_external_event(event);
+            break;
+        }
+
+        int callbacks_allowed = !request_is_shutting_down();
+        if (callbacks_allowed && have_clock &&
+            (automation_now_ms(&now_ms) != 0 || now_ms >= dispatch_deadline)) {
+            callbacks_allowed = 0;
+        }
+        if (callbacks_allowed && !event->result_callback_emitted) {
+            event->result_callback_emitted = 1;
+            if (automation_emit(failed ? "on_modbus_failed"
+                                       : "on_modbus_succeeded",
+                                failed ? "modbus_failed" : "modbus_succeeded",
+                                failed ? failure_reason : NULL,
                                 &event->request,
                                 1,
                                 0) != 0) {
@@ -2622,14 +3024,26 @@ automation_dispatch_pending(void) {
         }
         free(event);
     }
+    active_dispatch_deadline_ms = previous_dispatch_deadline;
     return result;
+}
+
+int
+automation_dispatch_pending(void) {
+    return automation_dispatch_internal(0);
+}
+
+int
+automation_dispatch_shutdown(void) {
+    return automation_dispatch_internal(1);
 }
 
 int
 automation_emit_timer(void) {
     int64_t now;
     if (automation_now_ms(&now) != 0) {
-        flog(NULL, "automation timer callback failed: clock unavailable\n");
+        automation_log_limited(
+            "automation timer callback failed: clock unavailable\n");
         return -1;
     }
     if (now - last_timer_ms < 1000) {

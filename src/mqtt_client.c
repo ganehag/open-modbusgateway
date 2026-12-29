@@ -27,10 +27,12 @@
 #include <limits.h>
 #include <mosquitto.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "automation.h"
 #include "config_parser.h"
@@ -42,43 +44,178 @@
 #define MQTT_MAX_REQUEST_PAYLOAD 2048
 #define MQTT_MAX_BLOCKED_LOG_PAYLOAD 256U
 #define MQTT_MAX_RESPONSE_PAYLOAD (16U * 1024U * 1024U)
+#define MQTT_REJECTION_REPLY_BURST 256U
+#define MQTT_REJECTION_EVENT_BURST 128U
+#define MQTT_BLOCKED_LOG_BURST 64U
+#define MQTT_REQUEST_ERROR_LOG_BURST 64U
+#define MQTT_PUBLISH_ERROR_LOG_BURST 64U
+#define MQTT_RATE_LIMIT_WINDOW_MS 1000
+
+// Defaults to connected so unit tests that call the message/reply helpers
+// directly without driving the connect callbacks keep their existing behavior.
+// The daemon explicitly marks the connection down until SUBACK succeeds.
+static bool mqtt_connection_ready = true;
+static bool mqtt_reconnect_requested = false;
+static bool mqtt_subscribe_pending = false;
+static bool mqtt_session_established = false;
+
+typedef struct {
+    int ready;
+    int64_t window_start_ms;
+    unsigned int count;
+} mqtt_rate_window_t;
+
+typedef struct {
+    mqtt_rate_window_t rejection_reply;
+    mqtt_rate_window_t rejection_event;
+    mqtt_rate_window_t blocked_log;
+    mqtt_rate_window_t request_error_log;
+    mqtt_rate_window_t publish_error_log;
+} mqtt_rate_windows_t;
+
+static pthread_mutex_t mqtt_rate_limit_mutex = PTHREAD_MUTEX_INITIALIZER;
+static mqtt_rate_windows_t mqtt_rate_windows;
+
+void
+mqtt_client_reset_rate_limits(void) {
+    pthread_mutex_lock(&mqtt_rate_limit_mutex);
+    memset(&mqtt_rate_windows, 0, sizeof(mqtt_rate_windows));
+    pthread_mutex_unlock(&mqtt_rate_limit_mutex);
+}
 
 static int
-parse_register_values(char *raw_registers, request_t *req) {
-    char *token = raw_registers;
+mqtt_rate_limit_allow(mqtt_rate_window_t *window, unsigned int burst) {
+    struct timespec now;
+    int have_clock = clock_gettime(CLOCK_MONOTONIC, &now) == 0;
+    int64_t now_ms =
+        have_clock ? (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 : 0;
 
-    for (uint16_t i = 0; i < req->register_count; i++) {
-        if (token == NULL || token[0] == '\0') {
-            return -1;
-        }
-
-        char *comma = strchr(token, ',');
-        if (i + 1 < req->register_count) {
-            if (comma == NULL) {
-                return -1;
-            }
-            *comma = '\0';
-        } else if (comma != NULL) {
-            return -1;
-        }
-
-        if (strspn(token, "0123456789") != strlen(token)) {
-            return -1;
-        }
-
-        char *end = NULL;
-        errno = 0;
-        unsigned long value = strtoul(token, &end, 10);
-        if (errno != 0 || end == token || *end != '\0' || value > UINT16_MAX ||
-            (req->function == 15 && value > 1)) {
-            return -1;
-        }
-
-        req->data[i] = (uint16_t)value;
-        token = comma != NULL ? comma + 1 : NULL;
+    pthread_mutex_lock(&mqtt_rate_limit_mutex);
+    if (!have_clock) {
+        pthread_mutex_unlock(&mqtt_rate_limit_mutex);
+        return 1;
     }
+    if (!window->ready || now_ms < window->window_start_ms ||
+        now_ms - window->window_start_ms >= MQTT_RATE_LIMIT_WINDOW_MS) {
+        window->ready = 1;
+        window->window_start_ms = now_ms;
+        window->count = 0;
+    }
+    int allowed = 0;
+    if (window->count < burst) {
+        window->count++;
+        allowed = 1;
+    }
+    pthread_mutex_unlock(&mqtt_rate_limit_mutex);
+    return allowed;
+}
 
-    return 0;
+static void
+mqtt_emit_rejection_event(unsigned long long cookie, int error) {
+    if (mqtt_rate_limit_allow(&mqtt_rate_windows.rejection_event,
+                              MQTT_REJECTION_EVENT_BURST)) {
+        automation_emit_request_rejected(cookie, error);
+    }
+}
+
+static void
+mqtt_log_request_error(const char *format, ...) {
+    if (!mqtt_rate_limit_allow(&mqtt_rate_windows.request_error_log,
+                               MQTT_REQUEST_ERROR_LOG_BURST)) {
+        return;
+    }
+    char message[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    flog(NULL, "%s", message);
+}
+
+static const char *
+mqtt_connack_error_string(const config_t *config, int result) {
+#if defined(LIBMOSQUITTO_VERSION_NUMBER) &&                                    \
+    LIBMOSQUITTO_VERSION_NUMBER >= 1006000
+    if (config != NULL && config->mqtt_protocol_version == MQTT_PROTOCOL_V5) {
+        return mosquitto_reason_string(result);
+    }
+#else
+    (void)config;
+#endif
+    return mosquitto_connack_string(result);
+}
+
+bool
+mqtt_client_is_connected(void) {
+    return __atomic_load_n(&mqtt_connection_ready, __ATOMIC_ACQUIRE);
+}
+
+void
+mqtt_client_set_connected(bool connected) {
+    if (connected) {
+        __atomic_store_n(&mqtt_reconnect_requested, false, __ATOMIC_RELEASE);
+    } else {
+        mqtt_session_established = false;
+    }
+    __atomic_store_n(&mqtt_connection_ready, connected, __ATOMIC_RELEASE);
+}
+
+static void
+mqtt_mark_disconnected(void) {
+    mqtt_subscribe_pending = false;
+    mqtt_client_set_connected(false);
+}
+
+void
+mqtt_client_request_reconnect(void) {
+    __atomic_store_n(&mqtt_reconnect_requested, true, __ATOMIC_RELEASE);
+}
+
+bool
+mqtt_client_take_reconnect_request(void) {
+    return __atomic_exchange_n(
+        &mqtt_reconnect_requested, false, __ATOMIC_ACQ_REL);
+}
+
+bool
+mqtt_client_publish_retryable(int rc) {
+    if (rc == MOSQ_ERR_NO_CONN || rc == MOSQ_ERR_CONN_LOST) {
+        return true;
+    }
+    if (rc == MOSQ_ERR_ERRNO) {
+        return mqtt_client_errno_is_transient(errno);
+    }
+    return false;
+}
+
+bool
+mqtt_client_errno_is_transient(int error) {
+    switch (error) {
+    case EINTR:
+    case EAGAIN:
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+    case EWOULDBLOCK:
+#endif
+    case ECONNRESET:
+    case ECONNABORTED:
+    case EPIPE:
+    case ENOTCONN:
+    case ETIMEDOUT:
+    case ENETDOWN:
+    case ENETUNREACH:
+    case ENETRESET:
+    case EHOSTDOWN:
+    case EHOSTUNREACH:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void
+mqtt_client_reset_connection_state(void) {
+    mqtt_mark_disconnected();
+    __atomic_store_n(&mqtt_reconnect_requested, false, __ATOMIC_RELEASE);
 }
 
 static int
@@ -87,7 +224,8 @@ parse_unsigned_field(const char *field,
                      unsigned long long maximum,
                      unsigned long long *value) {
     if (field == NULL || field[0] == '\0' ||
-        strspn(field, "0123456789") != strlen(field)) {
+        strspn(field, "0123456789") != strlen(field) ||
+        (field[0] == '0' && field[1] != '\0')) {
         return -1;
     }
 
@@ -103,10 +241,35 @@ parse_unsigned_field(const char *field,
 }
 
 static int
-is_valid_request_port(const char *port) {
-    if (port == NULL || port[0] == '0') {
-        return 0;
+parse_register_values(char *raw_registers, request_t *req) {
+    char *token = raw_registers;
+    unsigned long long maximum = req->function == 15 ? 1 : UINT16_MAX;
+
+    for (uint16_t i = 0; i < req->register_count; i++) {
+        if (token == NULL || token[0] == '\0') {
+            return -1;
+        }
+        char *comma = strchr(token, ',');
+        if (i + 1 < req->register_count) {
+            if (comma == NULL) {
+                return -1;
+            }
+            *comma = '\0';
+        } else if (comma != NULL) {
+            return -1;
+        }
+        unsigned long long value = 0;
+        if (parse_unsigned_field(token, 0, maximum, &value) != 0) {
+            return -1;
+        }
+        req->data[i] = (uint16_t)value;
+        token = comma != NULL ? comma + 1 : NULL;
     }
+    return 0;
+}
+
+static int
+is_valid_request_port(const char *port) {
     unsigned long long value = 0;
     return parse_unsigned_field(port, 1, UINT16_MAX, &value) == 0;
 }
@@ -126,6 +289,55 @@ sanitize_log_text(char *dst, size_t dst_size, const char *src) {
         }
     }
     dst[out] = '\0';
+}
+
+static void
+mqtt_copy_string(char *destination,
+                 size_t destination_size,
+                 const char *source) {
+    if (destination == NULL || destination_size == 0) {
+        return;
+    }
+    if (source == NULL) {
+        destination[0] = '\0';
+        return;
+    }
+    snprintf(destination, destination_size, "%s", source);
+}
+
+static int
+parse_modbus_target_fields(char *const *fields,
+                           size_t offset,
+                           request_t *request,
+                           char **raw_registers,
+                           bool has_value_block) {
+    unsigned long long value = 0;
+    if (parse_unsigned_field(fields[offset], 1, REQUEST_MAX_TIMEOUT, &value) !=
+        0) {
+        return -1;
+    }
+    request->timeout = (uint16_t)value;
+    if (parse_unsigned_field(
+            fields[offset + 1], 1, REQUEST_MAX_SLAVE_ID, &value) != 0) {
+        return -1;
+    }
+    request->slave_id = (uint8_t)value;
+    if (parse_unsigned_field(fields[offset + 2], 1, UINT8_MAX, &value) != 0) {
+        return -1;
+    }
+    request->function = (uint8_t)value;
+    if (parse_unsigned_field(
+            fields[offset + 3], 1, REQUEST_MAX_ADDRESS_ONE_BASED, &value) !=
+        0) {
+        return -1;
+    }
+    request->register_addr = (uint32_t)value;
+    if (parse_unsigned_field(fields[offset + 4], 0, UINT16_MAX, &value) != 0) {
+        return -1;
+    }
+    request->register_count = (uint16_t)value;
+    *raw_registers = has_value_block ? fields[offset + 5] : NULL;
+    return 0;
 }
 
 static int
@@ -175,8 +387,9 @@ parse_request_fields(char *buffer,
         return -1;
     }
 
-    size_t required_fields = request->format == 0 ? 10 : 8;
-    size_t maximum_fields = required_fields + 1;
+    size_t offset = request->format == 0 ? 5U : 3U;
+    size_t required_fields = offset + 5U;
+    size_t maximum_fields = required_fields + 1U;
     if (field_count < required_fields || field_count > maximum_fields) {
         return -1;
     }
@@ -188,57 +401,35 @@ parse_request_fields(char *buffer,
         }
         request->ip_type = (uint8_t)value;
         if (strlen(fields[3]) >= sizeof(request->ip) ||
-            strlen(fields[4]) >= sizeof(request->port) ||
-            parse_unsigned_field(fields[5], 1, 999, &value) != 0) {
+            strlen(fields[4]) >= sizeof(request->port)) {
             return -1;
         }
         strcpy(request->ip, fields[3]);
         strcpy(request->port, fields[4]);
-        request->timeout = (uint16_t)value;
-        if (parse_unsigned_field(fields[6], 1, 247, &value) != 0) {
-            return -1;
-        }
-        request->slave_id = (uint8_t)value;
-        if (parse_unsigned_field(fields[7], 1, UINT8_MAX, &value) != 0) {
-            return -1;
-        }
-        request->function = (uint8_t)value;
-        if (parse_unsigned_field(fields[8], 1, 65536, &value) != 0) {
-            return -1;
-        }
-        request->register_addr = (uint32_t)value;
-        if (parse_unsigned_field(fields[9], 0, UINT16_MAX, &value) != 0) {
-            return -1;
-        }
-        request->register_count = (uint16_t)value;
-        *raw_registers = *has_value_block ? fields[10] : NULL;
     } else {
-        if (strlen(fields[2]) >= sizeof(request->serial_id) ||
-            parse_unsigned_field(fields[3], 1, 999, &value) != 0) {
+        if (strlen(fields[2]) >= sizeof(request->serial_id)) {
             return -1;
         }
         *serial_token = fields[2];
-        request->timeout = (uint16_t)value;
-        if (parse_unsigned_field(fields[4], 1, 247, &value) != 0) {
-            return -1;
-        }
-        request->slave_id = (uint8_t)value;
-        if (parse_unsigned_field(fields[5], 1, UINT8_MAX, &value) != 0) {
-            return -1;
-        }
-        request->function = (uint8_t)value;
-        if (parse_unsigned_field(fields[6], 1, 65536, &value) != 0) {
-            return -1;
-        }
-        request->register_addr = (uint32_t)value;
-        if (parse_unsigned_field(fields[7], 0, UINT16_MAX, &value) != 0) {
-            return -1;
-        }
-        request->register_count = (uint16_t)value;
-        *raw_registers = *has_value_block ? fields[8] : NULL;
     }
 
-    return 0;
+    return parse_modbus_target_fields(
+        fields, offset, request, raw_registers, *has_value_block);
+}
+
+static void
+mqtt_reject_request(struct mosquitto *mosq,
+                    const char *topic,
+                    request_t *req,
+                    int error,
+                    const char *reason) {
+    if (mqtt_rate_limit_allow(&mqtt_rate_windows.rejection_reply,
+                              MQTT_REJECTION_REPLY_BURST)) {
+        mqtt_reply_error(
+            mosq, topic, req->cookie, error, reason, req->response_qos);
+    }
+    mqtt_emit_rejection_event(req->cookie, error);
+    free(req);
 }
 
 void
@@ -258,6 +449,9 @@ mqtt_message_callback(struct mosquitto *mosq,
     request_t *req = calloc(1, sizeof(request_t));
     char *buffer = NULL;
     char safe_payload[MQTT_MAX_BLOCKED_LOG_PAYLOAD + 1] = {0};
+    char automation_reason[128] = {0};
+    bool reserved = false;
+    const char *reject_reason = NULL;
     bool has_value_block = false;
 
     if (req == NULL) {
@@ -302,8 +496,8 @@ mqtt_message_callback(struct mosquitto *mosq,
         goto cleanup;
     }
 
-    if ((req->flags & REQUEST_FLAG_VERIFY) != 0 && req->function != 5 &&
-        req->function != 6 && req->function != 15 && req->function != 16) {
+    if ((req->flags & REQUEST_FLAG_VERIFY) != 0 &&
+        !request_function_is_write(req->function)) {
         error = MQTT_INVALID_REQUEST;
         goto cleanup;
     }
@@ -318,33 +512,33 @@ mqtt_message_callback(struct mosquitto *mosq,
         char safe_port[sizeof(req->port)];
         sanitize_log_text(safe_ip, sizeof(safe_ip), req->ip);
         sanitize_log_text(safe_port, sizeof(safe_port), req->port);
-        flog(NULL,
-             "format 0 parsed: %hhu %llu %hhu %s %s %hu %hhu %hhu %u %hu %s\n",
-             req->format,
-             req->cookie,
-             req->ip_type,
-             safe_ip,
-             safe_port,
-             req->timeout,
-             req->slave_id,
-             req->function,
-             req->register_addr,
-             req->register_count,
-             safe_values);
+        mqtt_log_request_error(
+            "format 0 parsed: %hhu %llu %hhu %s %s %hu %hhu %hhu %u %hu %s\n",
+            req->format,
+            req->cookie,
+            req->ip_type,
+            safe_ip,
+            safe_port,
+            req->timeout,
+            req->slave_id,
+            req->function,
+            req->register_addr,
+            req->register_count,
+            safe_values);
     } else {
         char safe_serial[sizeof(req->serial_id)];
         sanitize_log_text(safe_serial, sizeof(safe_serial), serial_token);
-        flog(NULL,
-             "format 1 parsed: %hhu %llu %s %hu %hhu %hhu %u %hu %s\n",
-             req->format,
-             req->cookie,
-             safe_serial,
-             req->timeout,
-             req->slave_id,
-             req->function,
-             req->register_addr,
-             req->register_count,
-             safe_values);
+        mqtt_log_request_error(
+            "format 1 parsed: %hhu %llu %s %hu %hhu %hhu %u %hu %s\n",
+            req->format,
+            req->cookie,
+            safe_serial,
+            req->timeout,
+            req->slave_id,
+            req->function,
+            req->register_addr,
+            req->register_count,
+            safe_values);
     }
 #endif
 
@@ -359,15 +553,13 @@ mqtt_message_callback(struct mosquitto *mosq,
         if (strchr(serial_token, ':') != NULL) {
             char safe_token[sizeof(req->serial_id)];
             sanitize_log_text(safe_token, sizeof(safe_token), serial_token);
-            flog(NULL,
-                 "unexpected serial override in gateway id '%s'\n",
-                 safe_token);
+            mqtt_log_request_error(
+                "unexpected serial override in gateway id '%s'\n", safe_token);
             error = MQTT_INVALID_REQUEST;
             goto cleanup;
         }
 
-        strncpy(req->serial_id, serial_token, sizeof(req->serial_id));
-        req->serial_id[sizeof(req->serial_id) - 1] = '\0';
+        mqtt_copy_string(req->serial_id, sizeof(req->serial_id), serial_token);
 
         serial_gateway_t *gateway =
             serial_gateway_find(config->serial_head, req->serial_id);
@@ -375,14 +567,13 @@ mqtt_message_callback(struct mosquitto *mosq,
         if (gateway == NULL) {
             char safe_id[sizeof(req->serial_id)];
             sanitize_log_text(safe_id, sizeof(safe_id), req->serial_id);
-            flog(NULL, "unknown serial gateway id '%s'\n", safe_id);
+            mqtt_log_request_error("unknown serial gateway id '%s'\n", safe_id);
             error = MQTT_INVALID_REQUEST;
             goto cleanup;
         }
 
-        strncpy(
-            req->serial_device, gateway->device, sizeof(req->serial_device));
-        req->serial_device[sizeof(req->serial_device) - 1] = '\0';
+        mqtt_copy_string(
+            req->serial_device, sizeof(req->serial_device), gateway->device);
         req->serial_baud = gateway->baudrate;
         req->serial_parity = gateway->parity;
         req->serial_data_bits = gateway->data_bits;
@@ -398,19 +589,9 @@ mqtt_message_callback(struct mosquitto *mosq,
         goto cleanup;
     }
 
-    if (req->format == 0 && req->ip_type > 2) {
-        error = MQTT_INVALID_REQUEST;
-        flog(NULL, "invalid IP type in request\n");
-        goto cleanup;
-    }
-
-    if (req->format == 0 && !is_valid_request_port(req->port)) {
-        error = MQTT_INVALID_REQUEST;
-        goto cleanup;
-    }
-
     if (req->format == 0 &&
-        ((req->ip_type == IP_TYPE_IPV4 &&
+        (!is_valid_request_port(req->port) ||
+         (req->ip_type == IP_TYPE_IPV4 &&
           inet_pton(AF_INET, req->ip, &(struct in_addr){0}) != 1) ||
          (req->ip_type == IP_TYPE_IPV6 &&
           inet_pton(AF_INET6, req->ip, &(struct in6_addr){0}) != 1) ||
@@ -422,40 +603,36 @@ mqtt_message_callback(struct mosquitto *mosq,
     // Parsing of register values
     if (req->function == 15 || req->function == 16) {
         if (!has_value_block) {
-            flog(NULL, "missing register payload for write request\n");
+            mqtt_log_request_error(
+                "missing register payload for write request\n");
             error = MQTT_INVALID_REQUEST;
             goto cleanup;
         }
 
         if (raw_registers == NULL ||
             parse_register_values(raw_registers, req) != 0) {
-            flog(NULL, "invalid register values supplied\n");
+            mqtt_log_request_error("invalid register values supplied\n");
             error = MQTT_INVALID_REQUEST;
             goto cleanup;
         }
-    } else {
-        if (has_value_block && req->format == 0) {
-            // format 0 includes a trailing values block only for writes
-            error = MQTT_INVALID_REQUEST;
-            flog(NULL, "unexpected payload for read request\n");
-            goto cleanup;
-        }
-        if (has_value_block && req->format == 1) {
-            error = MQTT_INVALID_REQUEST;
-            flog(NULL, "unexpected payload for read request\n");
-            goto cleanup;
-        }
+    } else if (has_value_block) {
+        error = MQTT_INVALID_REQUEST;
+        mqtt_log_request_error("unexpected payload for read request\n");
+        goto cleanup;
     }
 
     if (filter_match(config->head, req) != 0) {
         error = MQTT_MESSAGE_BLOCKED;
-        if ((size_t)message->payloadlen > MQTT_MAX_BLOCKED_LOG_PAYLOAD) {
-            flog(NULL,
-                 "request blocked {%s...} (%d bytes, truncated)\n",
-                 safe_payload,
-                 message->payloadlen);
-        } else {
-            flog(NULL, "request blocked {%s}\n", safe_payload);
+        if (mqtt_rate_limit_allow(&mqtt_rate_windows.blocked_log,
+                                  MQTT_BLOCKED_LOG_BURST)) {
+            if ((size_t)message->payloadlen > MQTT_MAX_BLOCKED_LOG_PAYLOAD) {
+                flog(NULL,
+                     "request blocked {%s...} (%d bytes, truncated)\n",
+                     safe_payload,
+                     message->payloadlen);
+            } else {
+                flog(NULL, "request blocked {%s}\n", safe_payload);
+            }
         }
         goto cleanup;
     }
@@ -466,101 +643,63 @@ mqtt_message_callback(struct mosquitto *mosq,
 
     req->mosq = mosq;
 
-    if (buffer != NULL) {
-        free(buffer);
-        buffer = NULL;
+    // Copy response_topic from config to request.
+    mqtt_copy_string(req->response_topic,
+                     sizeof(req->response_topic),
+                     config->response_topic);
+
+    // Reserve a worker slot before running Lua hooks so saturated capacity
+    // cannot be used to drive synchronous automation callbacks on every
+    // incoming message.
+    if (!request_thread_reserve()) {
+        reject_reason = "request capacity reached";
+        goto reject;
     }
+    reserved = true;
 
-    // copy request_topic from config to request
-    memset(req->response_topic, 0, sizeof(req->response_topic));
-    strncpy(req->response_topic,
-            config->response_topic,
-            sizeof(req->response_topic));
-
-    char automation_reason[128] = {0};
     int automation_result = automation_intercept_request(
         config, req, automation_reason, sizeof(automation_reason));
-    request_t filter_request = *req;
-    filter_request.register_addr++;
-    if (automation_result != 0 || request_validate_modbus(req, 0) != 0 ||
-        filter_match(config->head, &filter_request) != 0) {
-        error = MQTT_ERROR_MESSAGE;
-        const char *reason = automation_reason[0] != '\0'
-                                 ? automation_reason
-                                 : "request rejected by automation";
-        mqtt_reply_error(mosq,
-                         config->response_topic,
-                         req->cookie,
-                         error,
-                         reason,
-                         req->response_qos,
-                         req->response_retain);
-        automation_emit_request_rejected(req->cookie, error);
-        free(req);
-        goto done;
+    int automation_ok =
+        automation_result == 0 && request_validate_modbus(req, 0) == 0;
+    int filter_ok = 0;
+    if (automation_ok) {
+        // Filter rules use one-based register numbers; filter_match also
+        // clears and repopulates the pinned target on the request.
+        req->register_addr++;
+        filter_ok = filter_match(config->head, req) == 0;
+        req->register_addr--;
     }
-
-    // Automation hooks may have changed the target hostname; keep the pinned
-    // numeric target selected by the post-automation filter match.
-    req->resolved_ip_type = filter_request.resolved_ip_type;
-    memcpy(
-        req->resolved_ip, filter_request.resolved_ip, sizeof(req->resolved_ip));
-
-    if (!request_thread_reserve()) {
-        error = MQTT_ERROR_MESSAGE;
-        mqtt_reply_error(mosq,
-                         config->response_topic,
-                         req->cookie,
-                         error,
-                         "request capacity reached",
-                         req->response_qos,
-                         req->response_retain);
-        automation_emit_request_rejected(req->cookie, error);
-        free(req);
-        goto done;
+    if (!automation_ok || !filter_ok) {
+        reject_reason = automation_reason[0] != '\0'
+                            ? automation_reason
+                            : "request rejected by automation";
+        goto reject;
     }
 
     request_t accepted_request = *req;
-    if (pthread_create(&ptid, NULL, &handle_request, req) != 0) {
-        request_thread_release();
-        error = MQTT_ERROR_MESSAGE;
-        mqtt_reply_error(mosq,
-                         config->response_topic,
-                         req->cookie,
-                         error,
-                         "Unable to start request",
-                         req->response_qos,
-                         req->response_retain);
-        automation_emit_request_rejected(req->cookie, error);
-        free(req);
-        goto done;
+    if (request_worker_create(&ptid, req) != 0) {
+        reject_reason = "Unable to start request";
+        goto reject;
     }
 
     automation_emit_request_accepted(&accepted_request);
+    goto done;
 
+reject:
+    if (reserved) {
+        request_thread_release();
+    }
+    mqtt_reject_request(
+        mosq, config->response_topic, req, MQTT_ERROR_MESSAGE, reject_reason);
     goto done;
 
 cleanup:
-    if (buffer != NULL) {
-        free(buffer);
-        buffer = NULL;
-    }
-
     // Never retain replies to rejected/retained/invalid requests: a retained
     // ERROR would be redelivered on every reconnect.
-    mqtt_reply_error(mosq,
-                     config->response_topic,
-                     req->cookie,
-                     error,
-                     NULL,
-                     req->response_qos,
-                     false);
-    automation_emit_request_rejected(req->cookie, error);
-
-    // If something failed along the way
-    free(req);
+    mqtt_reject_request(mosq, config->response_topic, req, error, NULL);
 
 done:
+    free(buffer);
     return;
 }
 
@@ -573,23 +712,42 @@ mqtt_connect_callback(struct mosquitto *mosq, void *obj, int result) {
     }
 
     if (result != MOSQ_ERR_SUCCESS) {
+        mqtt_mark_disconnected();
         // The main loop reports on_mqtt_disconnected once from its error path.
         flog(NULL,
              "MQTT connection rejected: %s\n",
-             mosquitto_connack_string(result));
+             mqtt_connack_error_string(config, result));
         return;
     }
 
+    if (mqtt_subscribe_pending || mqtt_session_established) {
+        // Ignore duplicate CONNACKs while a subscription is already pending or
+        // the connection is already established.
+        return;
+    }
+    mqtt_client_set_connected(false);
     int rc =
         mosquitto_subscribe(mosq, NULL, config->request_topic, config->qos);
     if (rc != MOSQ_ERR_SUCCESS) {
+        mqtt_mark_disconnected();
         // Disconnecting makes the main loop observe the failure and emit a
         // single on_mqtt_disconnected event.
         flog(NULL, "unable to subscribe: %s\n", mosquitto_strerror(rc));
         mosquitto_disconnect(mosq);
         return;
     }
+    mqtt_subscribe_pending = true;
     // Wait for SUBACK before reporting the MQTT connection as usable.
+}
+
+void
+mqtt_disconnect_callback(struct mosquitto *mosq, void *obj, int rc) {
+    (void)mosq;
+    (void)obj;
+    (void)rc;
+    // Clear readiness immediately when libmosquitto processes a broker
+    // disconnect; the main loop still owns emitting on_mqtt_disconnected.
+    mqtt_mark_disconnected();
 }
 
 void
@@ -606,6 +764,7 @@ mqtt_subscribe_callback(struct mosquitto *mosq,
     }
 
     if (qos_count <= 0 || granted_qos == NULL) {
+        mqtt_mark_disconnected();
         // Disconnect without emitting here; the main loop reports the failed
         // connection attempt exactly once from its error path.
         flog(NULL, "MQTT subscription failed: invalid SUBACK payload\n");
@@ -616,6 +775,7 @@ mqtt_subscribe_callback(struct mosquitto *mosq,
     for (int i = 0; i < qos_count; i++) {
         int granted = granted_qos[i];
         if (granted == 0x80 || granted < 0 || granted > 2) {
+            mqtt_mark_disconnected();
             flog(NULL,
                  "MQTT subscription rejected by broker (granted QoS %d)\n",
                  granted);
@@ -623,15 +783,28 @@ mqtt_subscribe_callback(struct mosquitto *mosq,
             return;
         }
     }
-
+    if (!mqtt_subscribe_pending || mqtt_session_established) {
+        // Ignore unsolicited or duplicate SUBACK packets.
+        return;
+    }
+    mqtt_subscribe_pending = false;
+    mqtt_session_established = true;
+    mqtt_client_set_connected(true);
     automation_emit_mqtt_connected();
 }
 
 void
 mqtt_logfile_log(int rc) {
-    switch (rc) {
-    case MOSQ_ERR_SUCCESS:
+    int saved_errno = errno;
+    if (rc == MOSQ_ERR_SUCCESS) {
         return;
+    }
+    if (!mqtt_rate_limit_allow(&mqtt_rate_windows.publish_error_log,
+                               MQTT_PUBLISH_ERROR_LOG_BURST)) {
+        errno = saved_errno;
+        return;
+    }
+    switch (rc) {
     case MOSQ_ERR_INVAL:
         flog(NULL, "MQTT publish failed: invalid input parameters\n");
         break;
@@ -655,11 +828,6 @@ mqtt_logfile_log(int rc) {
     case MOSQ_ERR_ERRNO:
         flog(NULL, "MQTT publish failed: network error: %s\n", strerror(errno));
         break;
-        /*
-                case MOSQ_ERR_MALFORMED_UTF8:
-                    flog(NULL, "malformed reply topic\n");
-                break;
-        */
     default:
         flog(NULL,
              "MQTT publish failed: unknown error while publishing to broker "
@@ -667,6 +835,7 @@ mqtt_logfile_log(int rc) {
              rc);
         break;
     }
+    errno = saved_errno;
 }
 
 void
@@ -693,6 +862,10 @@ mqtt_publish_v5_callback(struct mosquitto *mosq,
     (void)props;
 
     if (reason_code >= 0 && reason_code < 0x80) {
+        return;
+    }
+    if (!mqtt_rate_limit_allow(&mqtt_rate_windows.publish_error_log,
+                               MQTT_PUBLISH_ERROR_LOG_BURST)) {
         return;
     }
 
@@ -739,51 +912,60 @@ mqtt_register_publish_callbacks(struct mosquitto *mosq, int protocol_version) {
     return 0;
 }
 
-void
+static int
+mqtt_publish_reply(struct mosquitto *mosq,
+                   const char *topic,
+                   int payloadlen,
+                   const char *payload,
+                   int qos,
+                   bool retain) {
+    int rc =
+        mosquitto_publish(mosq, NULL, topic, payloadlen, payload, qos, retain);
+    mqtt_logfile_log(rc);
+    return rc;
+}
+
+static int
+mqtt_reply_error_message(struct mosquitto *mosq,
+                         const char *topic,
+                         unsigned long long int cookie,
+                         int qos,
+                         const char *message) {
+    return mqtt_reply_error(
+        mosq, topic, cookie, MQTT_ERROR_MESSAGE, message, qos);
+}
+
+int
 mqtt_reply_error(struct mosquitto *mosq,
                  const char *topic,
                  unsigned long long int cookie,
                  int error,
                  const char *str_msg,
-                 int qos,
-                 bool retain) {
-    char error_msg[256];
-    memset(error_msg, 0, sizeof(error_msg));
-
+                 int qos) {
+    const char *detail = "UNKNOWN";
     switch (error) {
     case MQTT_INVALID_REQUEST:
-        snprintf(error_msg,
-                 sizeof(error_msg),
-                 "%llu ERROR: INVALID REQUEST",
-                 cookie);
+        detail = "INVALID REQUEST";
         break;
     case MQTT_MESSAGE_BLOCKED:
-        snprintf(error_msg,
-                 sizeof(error_msg),
-                 "%llu ERROR: MESSAGE BLOCKED",
-                 cookie);
+        detail = "MESSAGE BLOCKED";
         break;
     case MQTT_ERROR_MESSAGE:
-        snprintf(error_msg,
-                 sizeof(error_msg),
-                 "%llu ERROR: %s",
-                 cookie,
-                 str_msg != NULL ? str_msg : "REQUEST FAILED");
+        detail = str_msg != NULL ? str_msg : "REQUEST FAILED";
         break;
     default:
-        snprintf(error_msg, sizeof(error_msg), "%llu ERROR: UNKNOWN", cookie);
         break;
     }
+    char error_msg[256];
+    snprintf(error_msg, sizeof(error_msg), "%llu ERROR: %s", cookie, detail);
 
     // Error replies must never be retained, even when responses are configured
     // as retained, so stale failures are not redelivered on reconnect.
-    (void)retain;
-    int rc = mosquitto_publish(
-        mosq, NULL, topic, (int)strlen(error_msg), error_msg, qos, false);
-    mqtt_logfile_log(rc);
+    return mqtt_publish_reply(
+        mosq, topic, (int)strlen(error_msg), error_msg, qos, false);
 }
 
-void
+int
 mqtt_reply_state(struct mosquitto *mosq,
                  const char *topic,
                  unsigned long long int cookie,
@@ -791,21 +973,49 @@ mqtt_reply_state(struct mosquitto *mosq,
                  int qos,
                  bool retain) {
     if (state == NULL || state[0] == '\0') {
-        return;
+        return MOSQ_ERR_INVAL;
     }
 
     char msg[128];
     int written = snprintf(msg, sizeof(msg), "%llu STATE %s", cookie, state);
     if (written < 0 || (size_t)written >= sizeof(msg)) {
-        return;
+        return MOSQ_ERR_INVAL;
     }
 
-    int rc = mosquitto_publish(
-        mosq, NULL, topic, (int)strlen(msg), msg, qos, retain);
-    mqtt_logfile_log(rc);
+    return mqtt_publish_reply(mosq, topic, written, msg, qos, retain);
 }
 
-void
+int
+mqtt_reply_request_ok(const request_t *request) {
+    if (request == NULL) {
+        return MOSQ_ERR_INVAL;
+    }
+    uint32_t data_length = request_function_is_read(request->function)
+                               ? request->register_count
+                               : 0;
+    return mqtt_reply_ok(request->mosq,
+                         request->response_topic,
+                         request->cookie,
+                         data_length,
+                         request->data,
+                         request->response_qos,
+                         request->response_retain);
+}
+
+int
+mqtt_reply_request_error(const request_t *request, const char *message) {
+    if (request == NULL) {
+        return MOSQ_ERR_INVAL;
+    }
+    return mqtt_reply_error(request->mosq,
+                            request->response_topic,
+                            request->cookie,
+                            MQTT_ERROR_MESSAGE,
+                            message,
+                            request->response_qos);
+}
+
+int
 mqtt_reply_ok(struct mosquitto *mosq,
               const char *topic,
               unsigned long long int cookie,
@@ -816,113 +1026,62 @@ mqtt_reply_ok(struct mosquitto *mosq,
     char prefix[32];
     int prefix_len = snprintf(prefix, sizeof(prefix), "%llu OK", cookie);
     if (prefix_len < 0 || (size_t)prefix_len >= sizeof(prefix)) {
-        mqtt_reply_error(mosq,
-                         topic,
-                         cookie,
-                         MQTT_ERROR_MESSAGE,
-                         "unable to format response",
-                         qos,
-                         retain);
-        return;
+        return mqtt_reply_error_message(
+            mosq, topic, cookie, qos, "unable to format response");
     }
 
     if (datalen == 0) {
-        int rc = mosquitto_publish(
-            mosq, NULL, topic, prefix_len, prefix, qos, retain);
-        mqtt_logfile_log(rc);
-        return;
+        return mqtt_publish_reply(mosq, topic, prefix_len, prefix, qos, retain);
     }
 
     if (data == NULL) {
-        mqtt_reply_error(mosq,
-                         topic,
-                         cookie,
-                         MQTT_ERROR_MESSAGE,
-                         "missing response data",
-                         qos,
-                         retain);
-        return;
+        return mqtt_reply_error_message(
+            mosq, topic, cookie, qos, "missing response data");
     }
 
     // Each register is at most five digits plus one separator.
     if ((uint64_t)datalen * 6U + (uint64_t)prefix_len + 2U >
         MQTT_MAX_RESPONSE_PAYLOAD) {
-        mqtt_reply_error(mosq,
-                         topic,
-                         cookie,
-                         MQTT_ERROR_MESSAGE,
-                         "response too large",
-                         qos,
-                         retain);
-        return;
+        return mqtt_reply_error_message(
+            mosq, topic, cookie, qos, "response too large");
     }
 
     char *data_str = join_regs_str((size_t)datalen, data, " ");
     if (data_str == NULL) {
-        mqtt_reply_error(mosq,
-                         topic,
-                         cookie,
-                         MQTT_ERROR_MESSAGE,
-                         "out of memory",
-                         qos,
-                         retain);
-        return;
+        return mqtt_reply_error_message(
+            mosq, topic, cookie, qos, "out of memory");
     }
 
     size_t data_len = strlen(data_str);
     if (data_len > SIZE_MAX - (size_t)prefix_len - 2) {
         free(data_str);
-        mqtt_reply_error(mosq,
-                         topic,
-                         cookie,
-                         MQTT_ERROR_MESSAGE,
-                         "response too large",
-                         qos,
-                         retain);
-        return;
+        return mqtt_reply_error_message(
+            mosq, topic, cookie, qos, "response too large");
     }
     size_t message_len = (size_t)prefix_len + 1 + data_len;
     if (message_len > MQTT_MAX_RESPONSE_PAYLOAD ||
         message_len > (size_t)INT_MAX) {
         free(data_str);
-        mqtt_reply_error(mosq,
-                         topic,
-                         cookie,
-                         MQTT_ERROR_MESSAGE,
-                         "response too large",
-                         qos,
-                         retain);
-        return;
+        return mqtt_reply_error_message(
+            mosq, topic, cookie, qos, "response too large");
     }
 
     char *msg = malloc(message_len + 1);
     if (msg == NULL) {
         free(data_str);
-        mqtt_reply_error(mosq,
-                         topic,
-                         cookie,
-                         MQTT_ERROR_MESSAGE,
-                         "out of memory",
-                         qos,
-                         retain);
-        return;
+        return mqtt_reply_error_message(
+            mosq, topic, cookie, qos, "out of memory");
     }
     int written = snprintf(msg, message_len + 1, "%s %s", prefix, data_str);
     free(data_str);
     if (written < 0 || (size_t)written != message_len) {
         free(msg);
-        mqtt_reply_error(mosq,
-                         topic,
-                         cookie,
-                         MQTT_ERROR_MESSAGE,
-                         "unable to format response",
-                         qos,
-                         retain);
-        return;
+        return mqtt_reply_error_message(
+            mosq, topic, cookie, qos, "unable to format response");
     }
 
-    int rc = mosquitto_publish(
-        mosq, NULL, topic, (int)message_len, msg, qos, retain);
-    mqtt_logfile_log(rc);
+    int rc =
+        mqtt_publish_reply(mosq, topic, (int)message_len, msg, qos, retain);
     free(msg);
+    return rc;
 }
