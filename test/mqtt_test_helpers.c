@@ -118,7 +118,18 @@ request_submit_internal(request_t *request) {
 
 int
 request_worker_create(pthread_t *thread, request_t *request) {
+#ifdef OPENMMG_FUZZ_HARNESS
+    (void)thread;
+    if (create_result != 0) {
+        captured_request = NULL;
+        return create_result;
+    }
+    captured_request = request;
+    publish_count_at_request_start = publish_count;
+    return 0;
+#else
     return pthread_create(thread, NULL, &handle_request, request);
+#endif
 }
 
 void
@@ -411,6 +422,7 @@ mosquitto_publish(struct mosquitto *mosq,
     return publish_result;
 }
 
+#ifndef OPENMMG_FUZZ_HARNESS
 int
 pthread_create(pthread_t *thread,
                const pthread_attr_t *attr,
@@ -430,6 +442,7 @@ pthread_create(pthread_t *thread,
     publish_count_at_request_start = publish_count;
     return 0;
 }
+#endif
 
 char *
 join_regs_str(const size_t datalen, const uint16_t *data, const char *sep) {

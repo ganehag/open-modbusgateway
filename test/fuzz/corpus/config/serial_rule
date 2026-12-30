@@ -1,0 +1,14 @@
+config serial_gateway
+    option id 'ttyusb0'
+    option device '/dev/ttyUSB0'
+    option baudrate '115200'
+    option parity 'even'
+    option data_bits '8'
+    option stop_bits '1'
+    option slave_id '3'
+
+config rule
+    option serial_id 'ttyusb0'
+    option slave_id '3'
+    option function '3'
+    option register_address '1-10'

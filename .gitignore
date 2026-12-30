@@ -22,6 +22,9 @@ node_modules
 /test/*.trs
 /test/test-suite.log
 /test/test
+/test/fuzz/fuzz_config
+/test/fuzz/fuzz_iprange
+/test/fuzz/fuzz_mqtt
 /test-driver
 /modbusgateway-*.tar.*
 /coverage.txt
