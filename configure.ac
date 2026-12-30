@@ -27,18 +27,20 @@ fi
 # Enable only compiler/linker hardening flags that this toolchain supports.
 # User-provided flags and toolchain defaults are preserved; these probes are
 # skipped when the corresponding option is already present or unsupported.
-AC_DEFUN([OPENMMG_CHECK_COMPILE_FLAGS],
+AC_DEFUN([OPENMMG_CHECK_CFLAGS],
 [
   case " $CFLAGS " in
     *" $2 "*)
-      AC_MSG_CHECKING([whether C compiler accepts $3])
+      AC_MSG_CHECKING([whether C compiler and linker accept $3])
       AC_MSG_RESULT([already enabled])
       ;;
     *)
       openmmg_hardening_save_CFLAGS=$CFLAGS
       CFLAGS="$openmmg_hardening_save_CFLAGS $1"
-      AC_MSG_CHECKING([whether C compiler accepts $3])
-      AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[]], [[]])],
+      AC_MSG_CHECKING([whether C compiler and linker accept $3])
+      AC_LINK_IFELSE(
+        [AC_LANG_PROGRAM([[#include <unistd.h>]],
+          [[return getpid() < 0;]])],
         [AC_MSG_RESULT([yes])],
         [AC_MSG_RESULT([no])
          CFLAGS=$openmmg_hardening_save_CFLAGS])
@@ -47,7 +49,7 @@ AC_DEFUN([OPENMMG_CHECK_COMPILE_FLAGS],
 ])
 
 AC_DEFUN([OPENMMG_CHECK_CFLAG],
-[OPENMMG_CHECK_COMPILE_FLAGS([$1], [$1], [$1])])
+[OPENMMG_CHECK_CFLAGS([$1], [$1], [$1])])
 
 OPENMMG_CHECK_CFLAG([-fstack-protector-strong])
 
@@ -79,7 +81,7 @@ else
   AC_MSG_RESULT([skipped, already defined])
 fi
 
-OPENMMG_CHECK_COMPILE_FLAGS(
+OPENMMG_CHECK_CFLAGS(
   [-Wformat -Werror=format-security],
   [-Werror=format-security],
   [format-security warnings])
