@@ -79,6 +79,7 @@ make -C test check TESTS=request_tests
 make coverage       # requires gcovr
 make -C test lua-example-check           # requires luac
 make -C test lua-example-check-luajit    # requires luajit
+make -C test/fuzz smoke                  # requires clang with libFuzzer
 ```
 
 `make check` builds and runs two CUnit binaries: `openmmg_tests` covers
