@@ -1,3 +1,4 @@
+#include <arpa/inet.h>
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,6 +100,45 @@ parse_config_text(const char *text, config_t *config) {
     return parse_config_bytes(text, strlen(text), config);
 }
 
+static char *
+repeat_text(const char *unit, size_t count) {
+    size_t unit_len = strlen(unit);
+    char *text = malloc(unit_len * count + 1);
+    if (text == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0; i < count; i++) {
+        memcpy(text + i * unit_len, unit, unit_len);
+    }
+    text[unit_len * count] = '\0';
+    return text;
+}
+
+static char *
+build_serial_gateway_sequence(size_t count) {
+    size_t capacity = count * 128 + 1;
+    char *text = malloc(capacity);
+    if (text == NULL) {
+        return NULL;
+    }
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++) {
+        int written = snprintf(text + used,
+                               capacity - used,
+                               "config serial_gateway\n"
+                               "    option id 'gw%u'\n"
+                               "    option device '/dev/ttyUSB%u'\n",
+                               (unsigned int)i,
+                               (unsigned int)i);
+        if (written < 0 || (size_t)written >= capacity - used) {
+            free(text);
+            return NULL;
+        }
+        used += (size_t)written;
+    }
+    return text;
+}
+
 static void
 init_minimal_valid_config(config_t *config) {
     memset(config, 0, sizeof(*config));
@@ -162,21 +202,11 @@ test_config_parse_file(void) {
 
 void
 test_config_parse_single_rule(void) {
-    // create a temporary file
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-
     // filter head to store the rules
-    // write some lines to the file
-    fprintf(file, "%s", file_content_single);
-
-    // rewind the file
-    rewind(file);
-
     config_t config;
     memset(&config, 0, sizeof(config));
 
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), 0);
+    CU_ASSERT_EQUAL(parse_config_text(file_content_single, &config), 0);
 
     // check the config
     CU_ASSERT_PTR_NOT_NULL(config.head);
@@ -271,25 +301,12 @@ test_config_parse_single_rule(void) {
 
     // free the filter list
     config_free_lists(&config);
-
-    // remove the file
-    fclose(file); // not needed, but good practice
 }
 
 void
 test_validate_config_without_rules(void) {
     config_t config;
-    memset(&config, 0, sizeof(config));
-
-    strncpy(config.host, "127.0.0.1", sizeof(config.host) - 1);
-    config.port = 1883;
-    config.qos = 0;
-    config.clean_session = 1;
-    config.max_inflight_requests = 20;
-    strncpy(config.client_id, "test-client", sizeof(config.client_id) - 1);
-    strncpy(config.request_topic, "request", sizeof(config.request_topic) - 1);
-    strncpy(
-        config.response_topic, "response", sizeof(config.response_topic) - 1);
+    init_minimal_valid_config(&config);
 
     CU_ASSERT_EQUAL(validate_config(&config), 0);
 
@@ -383,16 +400,7 @@ test_validate_config_without_rules(void) {
 void
 test_validate_config_tls_options(void) {
     config_t config;
-    memset(&config, 0, sizeof(config));
-
-    strncpy(config.host, "127.0.0.1", sizeof(config.host) - 1);
-    config.port = 1883;
-    config.clean_session = 1;
-    config.max_inflight_requests = 20;
-    strncpy(config.client_id, "test-client", sizeof(config.client_id) - 1);
-    strncpy(config.request_topic, "request", sizeof(config.request_topic) - 1);
-    strncpy(
-        config.response_topic, "response", sizeof(config.response_topic) - 1);
+    init_minimal_valid_config(&config);
 
     strncpy(config.ca_cert_path, "ca.crt", sizeof(config.ca_cert_path) - 1);
     CU_ASSERT_EQUAL(validate_config(&config), 0);
@@ -415,38 +423,25 @@ test_validate_config_tls_options(void) {
 
 void
 test_config_rejects_legacy_tls(void) {
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-
-    fprintf(file,
-            "config mqtt\n"
-            "\toption tls_version 'tlsv1.1'\n");
-    rewind(file);
-
     config_t config;
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config),
+    CU_ASSERT_EQUAL(parse_config_text("config mqtt\n"
+                                      "\toption tls_version 'tlsv1.1'\n",
+                                      &config),
                     CONFIG_PARSER_ERROR_INVALID_TLS_VERSION);
-    fclose(file);
 }
 
 void
 test_config_parses_request_limit(void) {
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-
-    fprintf(file,
-            "config mqtt\n"
-            "\toption max_inflight_requests '7'\n"
-            "\toption reconnect_delay '3'\n");
-    rewind(file);
-
     config_t config;
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), 0);
+    CU_ASSERT_EQUAL(parse_config_text("config mqtt\n"
+                                      "\toption max_inflight_requests '7'\n"
+                                      "\toption reconnect_delay '3'\n",
+                                      &config),
+                    0);
     CU_ASSERT_EQUAL(config.max_inflight_requests, 7);
     CU_ASSERT_EQUAL(config.reconnect_delay, 3);
-    fclose(file);
 }
 
 void
@@ -513,16 +508,12 @@ test_config_rule_count_bound(void) {
                              "    option function '3'\n"
                              "    option register_address '1'\n";
 
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    for (size_t i = 0; i < CONFIG_MAX_RULES; i++) {
-        fprintf(file, "%s", rule_text);
-    }
-    rewind(file);
+    char *rules = repeat_text(rule_text, CONFIG_MAX_RULES);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(rules);
 
     config_t config;
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_OK);
+    CU_ASSERT_EQUAL(parse_config_text(rules, &config), CONFIG_PARSER_OK);
     size_t filter_count = 0;
     for (filter_t *current = config.head; current != NULL;
          current = current->next) {
@@ -530,17 +521,13 @@ test_config_rule_count_bound(void) {
     }
     CU_ASSERT_EQUAL(filter_count, CONFIG_MAX_RULES);
     config_free_lists(&config);
-    fclose(file);
+    free(rules);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    for (size_t i = 0; i <= CONFIG_MAX_RULES; i++) {
-        fprintf(file, "%s", rule_text);
-    }
-    rewind(file);
+    rules = repeat_text(rule_text, CONFIG_MAX_RULES + 1);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(rules);
 
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_ERROR);
+    CU_ASSERT_EQUAL(parse_config_text(rules, &config), CONFIG_PARSER_ERROR);
     filter_count = 0;
     for (filter_t *current = config.head; current != NULL;
          current = current->next) {
@@ -548,26 +535,17 @@ test_config_rule_count_bound(void) {
     }
     CU_ASSERT_EQUAL(filter_count, CONFIG_MAX_RULES);
     config_free_lists(&config);
-    fclose(file);
+    free(rules);
 }
 
 void
 test_config_serial_gateway_count_bound(void) {
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    for (size_t i = 0; i < CONFIG_MAX_SERIAL_GATEWAYS; i++) {
-        fprintf(file,
-                "config serial_gateway\n"
-                "    option id 'gw%u'\n"
-                "    option device '/dev/ttyUSB%u'\n",
-                (unsigned int)i,
-                (unsigned int)i);
-    }
-    rewind(file);
+    char *gateways = build_serial_gateway_sequence(CONFIG_MAX_SERIAL_GATEWAYS);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(gateways);
 
     config_t config;
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_OK);
+    CU_ASSERT_EQUAL(parse_config_text(gateways, &config), CONFIG_PARSER_OK);
     size_t gateway_count = 0;
     for (serial_gateway_t *current = config.serial_head; current != NULL;
          current = current->next) {
@@ -575,22 +553,13 @@ test_config_serial_gateway_count_bound(void) {
     }
     CU_ASSERT_EQUAL(gateway_count, CONFIG_MAX_SERIAL_GATEWAYS);
     config_free_lists(&config);
-    fclose(file);
+    free(gateways);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    for (size_t i = 0; i <= CONFIG_MAX_SERIAL_GATEWAYS; i++) {
-        fprintf(file,
-                "config serial_gateway\n"
-                "    option id 'gw%u'\n"
-                "    option device '/dev/ttyUSB%u'\n",
-                (unsigned int)i,
-                (unsigned int)i);
-    }
-    rewind(file);
+    gateways = build_serial_gateway_sequence(CONFIG_MAX_SERIAL_GATEWAYS + 1);
+    CU_ASSERT_PTR_NOT_NULL_FATAL(gateways);
 
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_ERROR);
+    CU_ASSERT_EQUAL(parse_config_text(gateways, &config), CONFIG_PARSER_ERROR);
     gateway_count = 0;
     for (serial_gateway_t *current = config.serial_head; current != NULL;
          current = current->next) {
@@ -598,7 +567,7 @@ test_config_serial_gateway_count_bound(void) {
     }
     CU_ASSERT_EQUAL(gateway_count, CONFIG_MAX_SERIAL_GATEWAYS);
     config_free_lists(&config);
-    fclose(file);
+    free(gateways);
 
     serial_gateway_t extra;
     memset(&extra, 0, sizeof(extra));
@@ -632,100 +601,70 @@ test_config_serial_gateway_count_bound(void) {
 
 void
 test_config_rejects_unknown_or_malformed_options(void) {
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-
-    fprintf(file,
-            "config mqtt\n"
-            "\toption port_extra '1883'\n");
-    rewind(file);
-
     config_t config;
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_ERROR);
-    fclose(file);
+    CU_ASSERT_EQUAL(parse_config_text("config mqtt\n"
+                                      "\toption port_extra '1883'\n",
+                                      &config),
+                    CONFIG_PARSER_ERROR);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config mqtt\n"
-            "\toption port '1883oops'\n");
-    rewind(file);
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config),
+    CU_ASSERT_EQUAL(parse_config_text("config mqtt\n"
+                                      "\toption port '1883oops'\n",
+                                      &config),
                     CONFIG_PARSER_ERROR_INVALID_PORT);
-    fclose(file);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config mqtt\n"
-            "\toption reconnect_delay '0'\n");
-    rewind(file);
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_ERROR);
-    fclose(file);
+    CU_ASSERT_EQUAL(parse_config_text("config mqtt\n"
+                                      "\toption reconnect_delay '0'\n",
+                                      &config),
+                    CONFIG_PARSER_ERROR);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file, "option host 'localhost'\n");
-    rewind(file);
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_ERROR);
-    fclose(file);
+    CU_ASSERT_EQUAL(parse_config_text("option host 'localhost'\n", &config),
+                    CONFIG_PARSER_ERROR);
 }
 
 void
 test_config_rejects_oversized_values_and_ranges(void) {
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-
-    fprintf(file,
-            "config mqtt\n"
-            "\toption host '%0254d'\n",
-            0);
-    rewind(file);
+    char text[320];
+    int written = snprintf(text,
+                           sizeof(text),
+                           "config mqtt\n"
+                           "\toption host '%0254d'\n",
+                           0);
+    CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(text));
 
     config_t config;
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_ERROR);
-    fclose(file);
+    CU_ASSERT_EQUAL(parse_config_text(text, &config), CONFIG_PARSER_ERROR);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config rule\n"
-            "\toption ip '::ffff:127.0.0.1/128'\n"
-            "\toption port '65536'\n"
-            "\toption slave_id '1'\n"
-            "\toption function '3'\n"
-            "\toption register_address '1'\n");
-    rewind(file);
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config),
+    CU_ASSERT_EQUAL(parse_config_text("config rule\n"
+                                      "\toption ip '::ffff:127.0.0.1/128'\n"
+                                      "\toption port '65536'\n"
+                                      "\toption slave_id '1'\n"
+                                      "\toption function '3'\n"
+                                      "\toption register_address '1'\n",
+                                      &config),
                     CONFIG_PARSER_ERROR_INVALID_PORT);
     config_free_lists(&config);
-    fclose(file);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config serial_gateway\n"
-            "\toption id 'ttyusb0'\n"
-            "\toption device '/dev/ttyUSB0'\n"
-            "config rule\n"
-            "\toption serial_id 'ttyusb0'\n"
-            "\toption slave_id '1'\n"
-            "\toption function '3'\n"
-            "\toption register_address '65536'\n");
-    rewind(file);
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), 0);
+    CU_ASSERT_EQUAL(parse_config_text("config serial_gateway\n"
+                                      "\toption id 'ttyusb0'\n"
+                                      "\toption device '/dev/ttyUSB0'\n"
+                                      "config rule\n"
+                                      "\toption serial_id 'ttyusb0'\n"
+                                      "\toption slave_id '1'\n"
+                                      "\toption function '3'\n"
+                                      "\toption register_address '65536'\n",
+                                      &config),
+                    0);
     CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
     CU_ASSERT_EQUAL(config.head->register_address_min, 65536U);
     CU_ASSERT_EQUAL(config.head->register_address_max, 65536U);
     config_free_lists(&config);
-    fclose(file);
 }
 
 void
@@ -747,191 +686,144 @@ test_config_rejects_noncanonical_port_ranges(void) {
     for (size_t i = 0;
          i < sizeof(noncanonical_ports) / sizeof(noncanonical_ports[0]);
          i++) {
-        FILE *file = tmpfile();
-        CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-        fprintf(file,
-                "config rule\n"
-                "\toption ip '::ffff:127.0.0.1/128'\n"
-                "\toption port '%s'\n"
-                "\toption slave_id '1'\n"
-                "\toption function '3'\n"
-                "\toption register_address '1'\n",
-                noncanonical_ports[i]);
-        rewind(file);
+        char text[512];
+        int written = snprintf(text,
+                               sizeof(text),
+                               "config rule\n"
+                               "\toption ip '::ffff:127.0.0.1/128'\n"
+                               "\toption port '%s'\n"
+                               "\toption slave_id '1'\n"
+                               "\toption function '3'\n"
+                               "\toption register_address '1'\n",
+                               noncanonical_ports[i]);
+        CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(text));
 
         config_t config;
         memset(&config, 0, sizeof(config));
-        CU_ASSERT_EQUAL(config_parse_file(file, &config),
+        CU_ASSERT_EQUAL(parse_config_text(text, &config),
                         CONFIG_PARSER_ERROR_INVALID_PORT);
         CU_ASSERT_PTR_NULL(config.head);
         config_free_lists(&config);
-        fclose(file);
     }
 }
 
 void
 test_config_rejects_invalid_or_incomplete_rules(void) {
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config rule\n"
-            "\toption ip 'not_a_cidr'\n"
-            "\toption port '502'\n"
-            "\toption slave_id '1'\n"
-            "\toption function '3'\n"
-            "\toption register_address '1'\n");
-    rewind(file);
-
     config_t config;
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config),
+    CU_ASSERT_EQUAL(parse_config_text("config rule\n"
+                                      "\toption ip 'not_a_cidr'\n"
+                                      "\toption port '502'\n"
+                                      "\toption slave_id '1'\n"
+                                      "\toption function '3'\n"
+                                      "\toption register_address '1'\n",
+                                      &config),
                     CONFIG_PARSER_ERROR_INVALID_IP);
     CU_ASSERT_PTR_NULL(config.head);
-    fclose(file);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config rule\n"
-            "\toption serial_id 'ttyusb0'\n"
-            "\toption slave_id '1'\n"
-            "\toption function '3'\n"
-            "\toption register_address '0-10'\n");
-    rewind(file);
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config),
+    CU_ASSERT_EQUAL(parse_config_text("config rule\n"
+                                      "\toption serial_id 'ttyusb0'\n"
+                                      "\toption slave_id '1'\n"
+                                      "\toption function '3'\n"
+                                      "\toption register_address '0-10'\n",
+                                      &config),
                     CONFIG_PARSER_ERROR_INVALID_REGISTER_ADDRESS);
     CU_ASSERT_PTR_NULL(config.head);
-    fclose(file);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config serial_gateway\n"
-            "\toption id 'ttyusb0'\n"
-            "\toption device '/dev/ttyUSB0'\n"
-            "\toption ip '127.0.0.1'\n");
-    rewind(file);
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_ERROR);
-    fclose(file);
+    CU_ASSERT_EQUAL(parse_config_text("config serial_gateway\n"
+                                      "\toption id 'ttyusb0'\n"
+                                      "\toption device '/dev/ttyUSB0'\n"
+                                      "\toption ip '127.0.0.1'\n",
+                                      &config),
+                    CONFIG_PARSER_ERROR);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config rule\n"
-            "\toption serial_id 'ttyusb0'\n"
-            "\toption function '3'\n"
-            "\toption register_address '1'\n");
-    rewind(file);
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config),
+    CU_ASSERT_EQUAL(parse_config_text("config rule\n"
+                                      "\toption serial_id 'ttyusb0'\n"
+                                      "\toption function '3'\n"
+                                      "\toption register_address '1'\n",
+                                      &config),
                     CONFIG_PARSER_ERROR_INVALID_SLAVE_ID);
     CU_ASSERT_PTR_NULL(config.head);
-    fclose(file);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config rule\n"
-            "\toption serial_id 'ttyusb0'\n"
-            "\toption slave_id '1'\n"
-            "\toption function '99'\n"
-            "\toption register_address '1'\n");
-    rewind(file);
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config),
+    CU_ASSERT_EQUAL(parse_config_text("config rule\n"
+                                      "\toption serial_id 'ttyusb0'\n"
+                                      "\toption slave_id '1'\n"
+                                      "\toption function '99'\n"
+                                      "\toption register_address '1'\n",
+                                      &config),
                     CONFIG_PARSER_ERROR_INVALID_FUNCTION_CODE);
     CU_ASSERT_PTR_NULL(config.head);
-    fclose(file);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config rule\n"
-            "\toption ip '::1/128'\n"
-            "\toption serial_id 'ttyusb0'\n"
-            "\toption slave_id '1'\n"
-            "\toption function '3'\n"
-            "\toption register_address '1'\n");
-    rewind(file);
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_ERROR);
+    CU_ASSERT_EQUAL(parse_config_text("config rule\n"
+                                      "\toption ip '::1/128'\n"
+                                      "\toption serial_id 'ttyusb0'\n"
+                                      "\toption slave_id '1'\n"
+                                      "\toption function '3'\n"
+                                      "\toption register_address '1'\n",
+                                      &config),
+                    CONFIG_PARSER_ERROR);
     CU_ASSERT_PTR_NULL(config.head);
-    fclose(file);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config rule\n"
-            "\toption ip '::1/128'\n"
-            "\toption port '0-502'\n"
-            "\toption slave_id '1'\n"
-            "\toption function '3'\n"
-            "\toption register_address '1'\n");
-    rewind(file);
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config),
+    CU_ASSERT_EQUAL(parse_config_text("config rule\n"
+                                      "\toption ip '::1/128'\n"
+                                      "\toption port '0-502'\n"
+                                      "\toption slave_id '1'\n"
+                                      "\toption function '3'\n"
+                                      "\toption register_address '1'\n",
+                                      &config),
                     CONFIG_PARSER_ERROR_INVALID_PORT);
     CU_ASSERT_PTR_NULL(config.head);
-    fclose(file);
 }
 
 void
 test_config_allows_adjacent_sections(void) {
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config mqtt\n"
-            "\toption host 'localhost'\n"
-            "\n"
-            "\t# Comments and blank lines may appear inside a section.\n"
-            "\toption port '1883'\n"
-            "config serial_gateway\n"
-            "\toption id 'ttyusb0'\n"
-            "\t# Keep the device option visually separate.\n"
-            "\toption device '/dev/ttyUSB0'\n"
-            "config rule\n"
-            "\toption serial_id 'ttyusb0'\n"
-            "\toption slave_id '1'\n"
-            "\toption function '3'\n"
-            "\toption register_address '1-10'\n");
-    rewind(file);
-
     config_t config;
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), 0);
+    CU_ASSERT_EQUAL(parse_config_text("config mqtt\n"
+                                      "\toption host 'localhost'\n"
+                                      "\n"
+                                      "\t# Comments and blank lines may "
+                                      "appear inside a section.\n"
+                                      "\toption port '1883'\n"
+                                      "config serial_gateway\n"
+                                      "\toption id 'ttyusb0'\n"
+                                      "\t# Keep the device option visually "
+                                      "separate.\n"
+                                      "\toption device '/dev/ttyUSB0'\n"
+                                      "config rule\n"
+                                      "\toption serial_id 'ttyusb0'\n"
+                                      "\toption slave_id '1'\n"
+                                      "\toption function '3'\n"
+                                      "\toption register_address '1-10'\n",
+                                      &config),
+                    0);
     CU_ASSERT_STRING_EQUAL(config.host, "localhost");
     CU_ASSERT_PTR_NOT_NULL(config.serial_head);
     CU_ASSERT_PTR_NOT_NULL(config.head);
     config_free_lists(&config);
-    fclose(file);
 }
 
 void
 test_config_preserves_hashes_and_rejects_bad_quotes(void) {
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config mqtt\n"
-            "\toption password 'abc#123' # comment\n");
-    rewind(file);
-
     config_t config;
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), 0);
+    CU_ASSERT_EQUAL(parse_config_text("config mqtt\n"
+                                      "\toption password 'abc#123' # comment\n",
+                                      &config),
+                    0);
     CU_ASSERT_STRING_EQUAL(config.password, "abc#123");
-    fclose(file);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config mqtt\n"
-            "\toption host 'unterminated\n");
-    rewind(file);
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), CONFIG_PARSER_ERROR);
-    fclose(file);
+    CU_ASSERT_EQUAL(parse_config_text("config mqtt\n"
+                                      "\toption host 'unterminated\n",
+                                      &config),
+                    CONFIG_PARSER_ERROR);
 }
 
 void
@@ -946,32 +838,30 @@ test_hostname_validation_and_storage(void) {
     CU_ASSERT_FALSE(is_valid_hostname("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                                       "aaaaaaaaaaaaaaaaaaaaaaaa.com"));
 
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config mqtt\n"
-            "\toption host '%s'\n",
-            long_hostname);
-    rewind(file);
+    char text[256];
+    int written = snprintf(text,
+                           sizeof(text),
+                           "config mqtt\n"
+                           "\toption host '%s'\n",
+                           long_hostname);
+    CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(text));
     config_t config;
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), 0);
+    CU_ASSERT_EQUAL(parse_config_text(text, &config), 0);
     CU_ASSERT_STRING_EQUAL(config.host, long_hostname);
-    fclose(file);
 
-    file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-    fprintf(file,
-            "config rule\n"
-            "\toption ip '%s'\n"
-            "\toption port '502'\n"
-            "\toption slave_id '1'\n"
-            "\toption function '3'\n"
-            "\toption register_address '1-10'\n",
-            long_hostname);
-    rewind(file);
+    written = snprintf(text,
+                       sizeof(text),
+                       "config rule\n"
+                       "\toption ip '%s'\n"
+                       "\toption port '502'\n"
+                       "\toption slave_id '1'\n"
+                       "\toption function '3'\n"
+                       "\toption register_address '1-10'\n",
+                       long_hostname);
+    CU_ASSERT_TRUE(written > 0 && (size_t)written < sizeof(text));
     memset(&config, 0, sizeof(config));
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), 0);
+    CU_ASSERT_EQUAL(parse_config_text(text, &config), 0);
     CU_ASSERT_PTR_NOT_NULL_FATAL(config.head);
     CU_ASSERT_TRUE(config.head->has_hostname);
     CU_ASSERT_STRING_EQUAL(config.head->hostname, long_hostname);
@@ -997,7 +887,6 @@ test_hostname_validation_and_storage(void) {
     strncpy(request.ip, "other.example.com", sizeof(request.ip) - 1);
     CU_ASSERT_EQUAL(filter_match(config.head, &request), -1);
     config_free_lists(&config);
-    fclose(file);
 }
 
 void
@@ -1012,16 +901,10 @@ test_config_parser_malformed_input_smoke(void) {
         }
         input[sizeof(input) - 1] = '\0';
 
-        FILE *file = tmpfile();
-        CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-        fputs(input, file);
-        rewind(file);
-
         config_t config;
         memset(&config, 0, sizeof(config));
-        (void)config_parse_file(file, &config);
+        (void)parse_config_text(input, &config);
         config_free_lists(&config);
-        fclose(file);
     }
 }
 
@@ -1052,16 +935,10 @@ test_config_file_parser_errors(void) {
 
 void
 test_config_parse_serial_gateway(void) {
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-
-    fprintf(file, "%s", file_content_serial_gateway);
-    rewind(file);
-
     config_t config;
     memset(&config, 0, sizeof(config));
 
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), 0);
+    CU_ASSERT_EQUAL(parse_config_text(file_content_serial_gateway, &config), 0);
 
     serial_gateway_t *gateway = config.serial_head;
     CU_ASSERT_PTR_NOT_NULL(gateway);
@@ -1076,7 +953,6 @@ test_config_parse_serial_gateway(void) {
     CU_ASSERT_PTR_NULL(gateway->next);
 
     config_free_lists(&config);
-    fclose(file);
 }
 
 void
@@ -1298,34 +1174,20 @@ test_config_serial_gateway_line_settings(void) {
 
 void
 test_config_parse_automation(void) {
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-
-    fprintf(file, "%s", file_content_automation);
-    rewind(file);
-
     config_t config;
     memset(&config, 0, sizeof(config));
 
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), 0);
+    CU_ASSERT_EQUAL(parse_config_text(file_content_automation, &config), 0);
     CU_ASSERT_STRING_EQUAL(config.automation_script,
                            "/etc/openmmg/automation.lua");
-
-    fclose(file);
 }
 
 void
 test_config_parse_serial_rule(void) {
-    FILE *file = tmpfile();
-    CU_ASSERT_PTR_NOT_NULL_FATAL(file);
-
-    fprintf(file, "%s", file_content_serial_rule);
-    rewind(file);
-
     config_t config;
     memset(&config, 0, sizeof(config));
 
-    CU_ASSERT_EQUAL(config_parse_file(file, &config), 0);
+    CU_ASSERT_EQUAL(parse_config_text(file_content_serial_rule, &config), 0);
 
     filter_t *rule = config.head;
     CU_ASSERT_PTR_NOT_NULL(rule);
@@ -1337,7 +1199,6 @@ test_config_parse_serial_rule(void) {
     CU_ASSERT_EQUAL(rule->register_address_max, 10);
 
     config_free_lists(&config);
-    fclose(file);
 }
 
 void

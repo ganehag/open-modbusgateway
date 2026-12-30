@@ -121,35 +121,28 @@ process_log_reopen_request(void) {
 }
 
 static int
-install_signal_handlers(void) {
-    struct sigaction ignore;
-    memset(&ignore, 0, sizeof(ignore));
-    ignore.sa_handler = SIG_IGN;
-    sigemptyset(&ignore.sa_mask);
-    ignore.sa_flags = 0;
-    if (sigaction(SIGPIPE, &ignore, NULL) != 0) {
-        flog(NULL, "unable to ignore SIGPIPE: %s\n", strerror(errno));
-        return -1;
-    }
-
+install_signal_handler(int signum, void (*handler)(int)) {
     struct sigaction action;
     memset(&action, 0, sizeof(action));
-    action.sa_handler = handle_signal;
+    action.sa_handler = handler;
     sigemptyset(&action.sa_mask);
     // Do not set SA_RESTART so blocking waits observe shutdown promptly.
     action.sa_flags = 0;
-    if (sigaction(SIGINT, &action, NULL) != 0 ||
-        sigaction(SIGTERM, &action, NULL) != 0) {
+    return sigaction(signum, &action, NULL);
+}
+
+static int
+install_signal_handlers(void) {
+    if (install_signal_handler(SIGPIPE, SIG_IGN) != 0) {
+        flog(NULL, "unable to ignore SIGPIPE: %s\n", strerror(errno));
+        return -1;
+    }
+    if (install_signal_handler(SIGINT, handle_signal) != 0 ||
+        install_signal_handler(SIGTERM, handle_signal) != 0) {
         flog(NULL, "unable to install signal handlers: %s\n", strerror(errno));
         return -1;
     }
-
-    struct sigaction hup_action;
-    memset(&hup_action, 0, sizeof(hup_action));
-    hup_action.sa_handler = handle_sighup;
-    sigemptyset(&hup_action.sa_mask);
-    hup_action.sa_flags = 0;
-    if (sigaction(SIGHUP, &hup_action, NULL) != 0) {
+    if (install_signal_handler(SIGHUP, handle_sighup) != 0) {
         flog(NULL, "unable to install SIGHUP handler: %s\n", strerror(errno));
         return -1;
     }
@@ -176,10 +169,6 @@ sleep_interruptible_seconds(unsigned int seconds) {
         } else {
             remaining.tv_sec -= slice.tv_sec;
             remaining.tv_nsec -= slice.tv_nsec;
-            if (remaining.tv_nsec < 0) {
-                remaining.tv_sec--;
-                remaining.tv_nsec += 1000000000L;
-            }
         }
         process_log_reopen_request();
     }
@@ -248,14 +237,12 @@ resolve_relative_path(const char *config_dir,
 
 static int
 resolve_config_relative_paths(const char *config_path, config_t *config) {
-    char config_dir[PATH_MAX];
-    char config_resolved[PATH_MAX];
+    char directory_buf[PATH_MAX];
     char *directory = NULL;
     if (loaded_config_directory[0] != '\0') {
         directory = loaded_config_directory;
-    } else if (realpath(config_path, config_resolved) != NULL) {
-        memcpy(config_dir, config_resolved, strlen(config_resolved) + 1);
-        directory = dirname(config_dir);
+    } else if (realpath(config_path, directory_buf) != NULL) {
+        directory = dirname(directory_buf);
     } else {
         int saved_errno = errno;
         struct stat info;
@@ -270,14 +257,14 @@ resolve_config_relative_paths(const char *config_path, config_t *config) {
                  strerror(saved_errno));
             return -1;
         }
-        if (getcwd(config_dir, sizeof(config_dir)) == NULL) {
+        if (getcwd(directory_buf, sizeof(directory_buf)) == NULL) {
             flog(NULL,
                  "unable to determine working directory for config '%s': %s\n",
                  config_path,
                  strerror(errno));
             return -1;
         }
-        directory = config_dir;
+        directory = directory_buf;
     }
 
     struct {
@@ -378,10 +365,10 @@ move_fd_above_stderr(int fd) {
 }
 
 static int
-open_retry(const char *path, int flags, mode_t mode) {
+open_retry(const char *path, int flags) {
     int fd;
     do {
-        fd = open(path, flags, mode);
+        fd = open(path, flags);
     } while (fd < 0 && errno == EINTR);
     return fd;
 }
@@ -559,6 +546,15 @@ canonicalize_missing_path(const char *path, char *key, size_t key_size) {
 }
 
 static int
+try_resolve_lock_key(const char *path, char *key, size_t key_size) {
+    char canonical[PATH_MAX];
+    if (realpath(path, canonical) != NULL) {
+        return copy_lock_key(key, key_size, canonical);
+    }
+    return canonicalize_missing_path(path, key, key_size);
+}
+
+static int
 resolve_config_lock_key(int fd,
                         const char *config_path,
                         char *key,
@@ -566,11 +562,7 @@ resolve_config_lock_key(int fd,
     char resolved[PATH_MAX];
     int deleted = 0;
     if (read_proc_fd_path(fd, resolved, sizeof(resolved), &deleted) == 0) {
-        char canonical[PATH_MAX];
-        if (realpath(resolved, canonical) != NULL) {
-            return copy_lock_key(key, key_size, canonical);
-        }
-        if (canonicalize_missing_path(resolved, key, key_size) == 0) {
+        if (try_resolve_lock_key(resolved, key, key_size) == 0) {
             return 0;
         }
         if (!deleted && config_path_is_fd_alias(config_path)) {
@@ -584,10 +576,7 @@ resolve_config_lock_key(int fd,
         return copy_lock_key(key, key_size, config_path);
     }
 
-    if (realpath(config_path, resolved) != NULL) {
-        return copy_lock_key(key, key_size, resolved);
-    }
-    if (canonicalize_missing_path(config_path, key, key_size) == 0) {
+    if (try_resolve_lock_key(config_path, key, key_size) == 0) {
         return 0;
     }
     return copy_lock_key(key, key_size, config_path);
@@ -641,8 +630,7 @@ open_config_lock_directory(char *path_out, size_t path_out_size) {
         }
         return -1;
     }
-    int fd =
-        open_retry(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    int fd = open_retry(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         if (euid == 0) {
             flog(NULL,
@@ -906,23 +894,20 @@ load_config_from_path(const char *path, config_t *config) {
     int is_regular = S_ISREG(info.st_mode);
     if (geteuid() == 0) {
         if (!is_regular && !config_path_is_fd_alias(path)) {
-            RELEASE_CONFIG_FDS();
-            flog(NULL,
-                 "refusing configuration '%s': regular file required when "
-                 "running as root\n",
-                 path);
-            return CONFIG_PARSER_ERROR;
+            FAIL_CONFIG_LOAD(CONFIG_PARSER_ERROR,
+                             "refusing configuration '%s': regular file "
+                             "required when running as root\n",
+                             path);
         }
         if (is_regular &&
             (info.st_uid != 0 || (info.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
              !config_parent_directory_is_trusted(fd))) {
-            RELEASE_CONFIG_FDS();
-            flog(NULL,
-                 "refusing configuration '%s': root-owned file in a trusted "
-                 "root-owned directory without group/world write access is "
-                 "required when running as root\n",
-                 path);
-            return CONFIG_PARSER_ERROR;
+            FAIL_CONFIG_LOAD(CONFIG_PARSER_ERROR,
+                             "refusing configuration '%s': root-owned file in "
+                             "a trusted root-owned directory without "
+                             "group/world write access is required when "
+                             "running as root\n",
+                             path);
         }
     }
 
@@ -947,13 +932,6 @@ load_config_from_path(const char *path, config_t *config) {
                              path,
                              strerror(saved_errno));
         }
-    }
-    if (is_regular && lseek(parse_fd, 0, SEEK_SET) < 0) {
-        int saved_errno = errno;
-        FAIL_CONFIG_LOAD(CONFIG_PARSER_ERROR,
-                         "unable to seek config file '%s': %s\n",
-                         path,
-                         strerror(saved_errno));
     }
     FILE *file = fdopen(parse_fd, "r");
     if (file == NULL) {
@@ -999,16 +977,9 @@ resolve_privilege_target(const config_t *config, privilege_target_t *target) {
                  saved_errno != 0 ? strerror(saved_errno) : "user not found");
             return -1;
         }
-        int written = snprintf(target->username,
-                               sizeof(target->username),
-                               "%s",
-                               config->run_as_user);
-        if (written < 0 || (size_t)written >= sizeof(target->username)) {
-            flog(NULL,
-                 "run_as_user '%s' name is too long\n",
-                 config->run_as_user);
-            return -1;
-        }
+        memcpy(target->username,
+               config->run_as_user,
+               strlen(config->run_as_user) + 1);
         target->drop_user = 1;
         target->uid = pw->pw_uid;
         target->gid = pw->pw_gid;
@@ -1177,13 +1148,22 @@ daemon_remaining_timeout_ms(const struct timespec *deadline) {
 }
 
 static int
+daemon_status_read_error(void) {
+    flog(NULL, "unable to read daemon startup status: %s\n", strerror(errno));
+    return -1;
+}
+
+static int
+daemon_status_timeout(void) {
+    flog(NULL, "timed out waiting for daemon startup\n");
+    return -1;
+}
+
+static int
 wait_for_daemon_status(int fd) {
     struct timespec deadline;
     if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
-        flog(NULL,
-             "unable to read daemon startup status: %s\n",
-             strerror(errno));
-        return -1;
+        return daemon_status_read_error();
     }
     deadline.tv_sec += DAEMON_STARTUP_TIMEOUT_MS / 1000U;
     deadline.tv_nsec += (long)(DAEMON_STARTUP_TIMEOUT_MS % 1000U) * 1000000L;
@@ -1195,14 +1175,10 @@ wait_for_daemon_status(int fd) {
     for (;;) {
         int timeout_ms = daemon_remaining_timeout_ms(&deadline);
         if (timeout_ms < 0) {
-            flog(NULL,
-                 "unable to read daemon startup status: %s\n",
-                 strerror(errno));
-            return -1;
+            return daemon_status_read_error();
         }
         if (timeout_ms == 0) {
-            flog(NULL, "timed out waiting for daemon startup\n");
-            return -1;
+            return daemon_status_timeout();
         }
 
         struct pollfd pfd = {
@@ -1219,14 +1195,10 @@ wait_for_daemon_status(int fd) {
                 }
                 continue;
             }
-            flog(NULL,
-                 "unable to read daemon startup status: %s\n",
-                 strerror(errno));
-            return -1;
+            return daemon_status_read_error();
         }
         if (ready == 0) {
-            flog(NULL, "timed out waiting for daemon startup\n");
-            return -1;
+            return daemon_status_timeout();
         }
 
         unsigned char status = 1;
@@ -1238,12 +1210,9 @@ wait_for_daemon_status(int fd) {
             return 0;
         }
         if (bytes < 0) {
-            flog(NULL,
-                 "unable to read daemon startup status: %s\n",
-                 strerror(errno));
-        } else {
-            flog(NULL, "daemon failed to start\n");
+            return daemon_status_read_error();
         }
+        flog(NULL, "daemon failed to start\n");
         return -1;
     }
 }
@@ -1323,14 +1292,8 @@ disable_core_dumps_and_dumpability(void) {
 
 static int
 parse_proc_fd_name(const char *name) {
-    if (name == NULL || name[0] == '\0') {
-        return -1;
-    }
-    char *end = NULL;
-    errno = 0;
-    long value = strtol(name, &end, 10);
-    if (errno != 0 || end == name || *end != '\0' || value < 0 ||
-        value > INT_MAX) {
+    uint32_t value = 0;
+    if (name == NULL || parse_canonical_uint32(name, 0, INT_MAX, &value) != 0) {
         return -1;
     }
     return (int)value;
@@ -1412,8 +1375,8 @@ open_pidfile_secure(void) {
     if (realpath(dir, resolved) == NULL) {
         return -1;
     }
-    int dir_fd = open_retry(
-        resolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    int dir_fd =
+        open_retry(resolved, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dir_fd < 0) {
         return -1;
     }
@@ -1437,46 +1400,28 @@ open_pidfile_secure(void) {
 
 static int
 prepare_daemon_status_pipe(int status_pipe[2]) {
-    int read_fd = move_fd_above_stderr(status_pipe[0]);
-    if (read_fd < 0) {
-        flog(NULL,
-             "unable to configure daemon startup pipe: %s\n",
-             strerror(errno));
-        goto fail;
-    }
-    status_pipe[0] = read_fd;
-    int write_fd = move_fd_above_stderr(status_pipe[1]);
-    if (write_fd < 0) {
-        flog(NULL,
-             "unable to configure daemon startup pipe: %s\n",
-             strerror(errno));
-        goto fail;
-    }
-    status_pipe[1] = write_fd;
-
-    if (fcntl(status_pipe[0], F_SETFD, FD_CLOEXEC) == -1 ||
-        fcntl(status_pipe[1], F_SETFD, FD_CLOEXEC) == -1) {
-        flog(NULL,
-             "unable to configure daemon startup pipe: %s\n",
-             strerror(errno));
-        goto fail;
+    for (int i = 0; i < 2; i++) {
+        int moved = move_fd_above_stderr(status_pipe[i]);
+        if (moved < 0) {
+            goto fail;
+        }
+        status_pipe[i] = moved;
+        if (fcntl(status_pipe[i], F_SETFD, FD_CLOEXEC) == -1) {
+            goto fail;
+        }
     }
     return 0;
 
 fail:
+    flog(
+        NULL, "unable to configure daemon startup pipe: %s\n", strerror(errno));
     close(status_pipe[0]);
     close(status_pipe[1]);
     return -1;
 }
 
 static void
-daemon_fail_and_exit(int status_fd, int fd, int unlink_locked_file) {
-    if (unlink_locked_file && fd >= 0) {
-        unlink_locked_pidfile_fd(fd);
-    }
-    if (fd >= 0) {
-        close(fd);
-    }
+daemon_fail_and_exit(int status_fd) {
     unlink_pidfile();
     notify_daemon_parent(status_fd, 1);
     exit(EXIT_FAILURE);
@@ -1526,7 +1471,7 @@ daemonize(void) {
         flog(NULL,
              "unable to prepare standard file descriptors: %s\n",
              strerror(errno));
-        daemon_fail_and_exit(status_fd, -1, 0);
+        daemon_fail_and_exit(status_fd);
     }
 
     // change the file mode mask
@@ -1535,20 +1480,24 @@ daemonize(void) {
     int fd = open_pidfile_secure();
     if (fd < 0) {
         flog(NULL, "unable to open PID file\n");
-        daemon_fail_and_exit(status_fd, -1, 0);
+        daemon_fail_and_exit(status_fd);
     }
 
     if (flock_exclusive_nonblocking(fd) != 0) {
         flog(NULL, "process already running\n");
-        daemon_fail_and_exit(status_fd, fd, 0);
+        close(fd);
+        daemon_fail_and_exit(status_fd);
     }
 
     struct stat pid_info;
     if (fstat(fd, &pid_info) != 0 || !S_ISREG(pid_info.st_mode) ||
         pid_info.st_nlink != 1 || pid_info.st_uid != geteuid()) {
         flog(NULL, "refusing unsafe PID file '%s'\n", pidfile_path);
-        daemon_fail_and_exit(status_fd, fd, 0);
+        close(fd);
+        daemon_fail_and_exit(status_fd);
     }
+
+    daemon_pidfile_fd = fd;
 
     char pidbuf[16] = {0};
     if (fchmod(fd, 0600) != 0 || ftruncate(fd, 0) != 0 ||
@@ -1556,14 +1505,12 @@ daemonize(void) {
         snprintf(pidbuf, sizeof(pidbuf), "%d", getpid()) < 0 ||
         write(fd, pidbuf, strlen(pidbuf)) != (ssize_t)strlen(pidbuf)) {
         flog(NULL, "unable to write PID file\n");
-        daemon_fail_and_exit(status_fd, fd, 1);
+        daemon_fail_and_exit(status_fd);
     }
-
-    daemon_pidfile_fd = fd;
 
     if (set_logfile(logfile_path) != 0) {
         flog(NULL, "unable to open log file '%s'\n", logfile_path);
-        daemon_fail_and_exit(status_fd, -1, 0);
+        daemon_fail_and_exit(status_fd);
     }
 
     disable_core_dumps_and_dumpability();
@@ -1571,20 +1518,20 @@ daemonize(void) {
     // create a new SID for the child process
     if (setsid() < 0) {
         flog(NULL, "unable to create new SID for child process\n");
-        daemon_fail_and_exit(status_fd, -1, 0);
+        daemon_fail_and_exit(status_fd);
     }
 
     // change the current working directory
     if ((chdir("/")) < 0) {
         flog(NULL, "unable to change working directory to '/'\n");
-        daemon_fail_and_exit(status_fd, -1, 0);
+        daemon_fail_and_exit(status_fd);
     }
 
     if (redirect_standard_fds_to_devnull() != 0) {
         flog(NULL,
              "unable to redirect standard file descriptors: %s\n",
              strerror(errno));
-        daemon_fail_and_exit(status_fd, -1, 0);
+        daemon_fail_and_exit(status_fd);
     }
 
     daemon_status_fd = status_fd;

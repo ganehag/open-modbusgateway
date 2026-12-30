@@ -181,11 +181,11 @@ automation_queue_modbus_result(const request_t *request,
     stub_enqueue_result(request, succeeded, reason);
 }
 
-static int
+static void
 stub_dispatch_pending(int allow_shutdown) {
     if (!mqtt_client_is_connected() ||
         (!allow_shutdown && request_is_shutting_down())) {
-        return 0;
+        return;
     }
     for (;;) {
         pthread_mutex_lock(&stub_pending_mutex);
@@ -201,31 +201,29 @@ stub_dispatch_pending(int allow_shutdown) {
         if (pending == NULL) {
             break;
         }
-        if (!mqtt_client_is_connected()) {
-            // Requeue at the front if the connection dropped mid-drain.
-            stub_push_pending(pending, 1);
-            break;
-        }
-        if (stub_publish_result(&pending->request,
+        if (!mqtt_client_is_connected() ||
+            stub_publish_result(&pending->request,
                                 pending->succeeded,
                                 pending->reason[0] != '\0' ? pending->reason
                                                            : NULL)) {
+            // Requeue at the front if the connection dropped mid-drain.
             stub_push_pending(pending, 1);
             break;
         }
         free(pending);
     }
-    return 0;
 }
 
 int
 automation_dispatch_pending(void) {
-    return stub_dispatch_pending(0);
+    stub_dispatch_pending(0);
+    return 0;
 }
 
 int
 automation_dispatch_shutdown(void) {
-    return stub_dispatch_pending(1);
+    stub_dispatch_pending(1);
+    return 0;
 }
 
 int

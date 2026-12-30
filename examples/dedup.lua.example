@@ -27,7 +27,7 @@ local order_count = 0
 
 local function add_field(parts, value)
     local text = tostring(value == nil and "" or value)
-    parts[#parts + 1] = tostring(#text) .. ":" .. text
+    parts[#parts + 1] = #text .. ":" .. text
 end
 
 local function operation_fingerprint(request)

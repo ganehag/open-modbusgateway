@@ -5654,6 +5654,8 @@ fi
 
 
 
+
+
   case " $CFLAGS " in
     *" -fstack-protector-strong "*)
       { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether C compiler accepts -fstack-protector-strong" >&5
@@ -5710,9 +5712,9 @@ esac
 fi
 rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
 
-if test "x$fortify_already_defined" = "xno"; then
-  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether C compiler accepts -D_FORTIFY_SOURCE=2" >&5
+{ printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether C compiler accepts -D_FORTIFY_SOURCE=2" >&5
 printf %s "checking whether C compiler accepts -D_FORTIFY_SOURCE=2... " >&6; }
+if test "x$fortify_already_defined" = "xno"; then
   hardening_fortify_save_CFLAGS=$CFLAGS
   CFLAGS="$CFLAGS -D_FORTIFY_SOURCE=2 -Werror"
   cat confdefs.h - <<_ACEOF >conftest.$ac_ext
@@ -5742,8 +5744,6 @@ esac
 fi
 rm -f core conftest.err conftest.$ac_objext conftest.beam conftest.$ac_ext
 else
-  { printf "%s\n" "$as_me:${as_lineno-$LINENO}: checking whether C compiler accepts -D_FORTIFY_SOURCE=2" >&5
-printf %s "checking whether C compiler accepts -D_FORTIFY_SOURCE=2... " >&6; }
   { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: skipped, already defined" >&5
 printf "%s\n" "skipped, already defined" >&6; }
 fi

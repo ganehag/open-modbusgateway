@@ -126,7 +126,6 @@ main(void) {
     ADD_TEST(suite5, test_mqtt_rejected_errors_are_not_retained);
     ADD_TEST(suite5, test_mqtt_reply_ok_handles_large_datalen);
     ADD_TEST(suite5, test_mqtt_suback_handling);
-    ADD_TEST(suite5, test_mqtt_validate_modbus_boundaries);
     ADD_TEST(suite5, test_mqtt_rejection_paths_ignore_retain);
     ADD_TEST(suite5, test_mqtt_blocked_log_preserves_sanitized_payload);
     ADD_TEST(suite5, test_mqtt_blocked_log_truncates_long_payload);

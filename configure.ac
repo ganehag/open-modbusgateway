@@ -46,10 +46,10 @@ AC_DEFUN([OPENMMG_CHECK_COMPILE_FLAGS],
   esac
 ])
 
-OPENMMG_CHECK_COMPILE_FLAGS(
-  [-fstack-protector-strong],
-  [-fstack-protector-strong],
-  [-fstack-protector-strong])
+AC_DEFUN([OPENMMG_CHECK_CFLAG],
+[OPENMMG_CHECK_COMPILE_FLAGS([$1], [$1], [$1])])
+
+OPENMMG_CHECK_CFLAG([-fstack-protector-strong])
 
 fortify_already_defined=no
 AC_COMPILE_IFELSE(
@@ -61,8 +61,8 @@ AC_COMPILE_IFELSE(
   [fortify_already_defined=yes],
   [fortify_already_defined=no])
 
+AC_MSG_CHECKING([whether C compiler accepts -D_FORTIFY_SOURCE=2])
 if test "x$fortify_already_defined" = "xno"; then
-  AC_MSG_CHECKING([whether C compiler accepts -D_FORTIFY_SOURCE=2])
   hardening_fortify_save_CFLAGS=$CFLAGS
   CFLAGS="$CFLAGS -D_FORTIFY_SOURCE=2 -Werror"
   AC_COMPILE_IFELSE(
@@ -76,7 +76,6 @@ if test "x$fortify_already_defined" = "xno"; then
     [AC_MSG_RESULT([no])
      CFLAGS=$hardening_fortify_save_CFLAGS])
 else
-  AC_MSG_CHECKING([whether C compiler accepts -D_FORTIFY_SOURCE=2])
   AC_MSG_RESULT([skipped, already defined])
 fi
 
@@ -85,10 +84,7 @@ OPENMMG_CHECK_COMPILE_FLAGS(
   [-Werror=format-security],
   [format-security warnings])
 
-OPENMMG_CHECK_COMPILE_FLAGS(
-  [-fstack-clash-protection],
-  [-fstack-clash-protection],
-  [-fstack-clash-protection])
+OPENMMG_CHECK_CFLAG([-fstack-clash-protection])
 
 AC_MSG_CHECKING([whether linker accepts -Wl,-z,relro,-z,now])
 hardening_relro_save_LDFLAGS=$LDFLAGS

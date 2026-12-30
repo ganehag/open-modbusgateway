@@ -120,10 +120,15 @@ open_logfile_parent(const char *path,
     if (dir_fd < 0) {
         return -1;
     }
-    if (fstat(dir_fd, dir_info) != 0 || !S_ISDIR(dir_info->st_mode)) {
-        int saved_errno = errno != 0 ? errno : ENOTDIR;
+    if (fstat(dir_fd, dir_info) != 0) {
+        int saved_errno = errno;
         close(dir_fd);
         errno = saved_errno;
+        return -1;
+    }
+    if (!S_ISDIR(dir_info->st_mode)) {
+        close(dir_fd);
+        errno = ENOTDIR;
         return -1;
     }
     memcpy(base, base_part, strlen(base_part) + 1);
@@ -246,16 +251,7 @@ open_logfile_stream(const char *path, int *error_out) {
         goto fail;
     }
 
-    int flags = fcntl(fd, F_GETFL);
-    if (flags < 0) {
-        error = errno;
-        goto fail;
-    }
-    if ((flags & O_APPEND) == 0) {
-        error = EINVAL;
-        goto fail;
-    }
-    if (fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
+    if (fcntl(fd, F_SETFL, O_APPEND) < 0) {
         error = errno;
         goto fail;
     }
@@ -456,21 +452,17 @@ flog_filter(FILE *stream, filter_t *head) {
     pthread_mutex_lock(&log_mutex);
     FILE *target = resolve_stream_locked(stream);
     flockfile(target);
+    char timebuf[64];
+    format_log_timestamp(timebuf, sizeof(timebuf));
     filter_t *current = head;
     while (current != NULL) {
-        // prefix the output with timestamp
-        char timebuf[64];
-        format_log_timestamp(timebuf, sizeof(timebuf));
-
-        // convert iprange.ipaddr to string
-        char ipaddr[INET6_ADDRSTRLEN];
-        memset(ipaddr, 0, INET6_ADDRSTRLEN);
-        inet_ntop(AF_INET6, &current->iprange.ipaddr, ipaddr, INET6_ADDRSTRLEN);
-
         fprintf(target, "[%s] allow rule {", timebuf);
         if (current->applies_tcp && current->has_hostname) {
             fprintf(target, "%s", current->hostname);
         } else if (current->applies_tcp && current->has_ip_range) {
+            char ipaddr[INET6_ADDRSTRLEN] = {0};
+            inet_ntop(
+                AF_INET6, &current->iprange.ipaddr, ipaddr, sizeof(ipaddr));
             fprintf(target,
                     "%s/%d",
                     ipaddr,

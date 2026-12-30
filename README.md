@@ -296,11 +296,9 @@ Operational hardening:
   the resolved parent directory and rejects unsafe parents, and root-owned
   startup rejects non-root-owned log files in sticky or world-writable parent
   directories. The daemon PID file is likewise opened relative to a verified
-  parent directory. This applies only
-  to the daemon's configured log file; foreground logging goes to standard
-  error, so `SIGHUP` reopening is a no-op. Keep log permissions restrictive,
-  and ensure the runtime user owns the rotated log file or can create a new
-  file in the log directory if it must reopen after rotation.
+  parent directory. Keep log permissions restrictive, and ensure the runtime
+  user owns the rotated log file or can create a new file in the log directory
+  if it must reopen after rotation.
 - Request text is sanitized before logging (blocked-request payloads are
   truncated and non-printable characters replaced). Error replies never include
   the actual read-back value and are never retained. Rejected-request error

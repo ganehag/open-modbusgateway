@@ -18,7 +18,6 @@
  */
 
 #include <arpa/inet.h>
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,20 +45,11 @@ filter_add(filter_t **head, filter_t *filter) {
     if (head == NULL || filter == NULL) {
         return;
     }
-    filter_t *current = *head;
-
-    if (current == NULL) {
-        *head = filter;
-        return;
+    filter_t **tail = head;
+    while (*tail != NULL) {
+        tail = &(*tail)->next;
     }
-
-    while (current->next != NULL) {
-        current = current->next;
-    }
-
-    current->next = filter;
-
-    // ensure next is NULL
+    *tail = filter;
     filter->next = NULL;
 }
 
@@ -69,16 +59,11 @@ filter_free(filter_t **head) {
     if (head == NULL) {
         return;
     }
-    filter_t *current = *head;
-    filter_t *next;
-
-    while (current != NULL) {
-        next = current->next;
-        free(current);
-        current = next;
+    while (*head != NULL) {
+        filter_t *next = (*head)->next;
+        free(*head);
+        *head = next;
     }
-
-    *head = NULL;
 }
 
 static int filter_match_tcp(filter_t *filter, request_t *request);
@@ -147,27 +132,6 @@ filter_select_pinned_address(const filter_t *filter, request_t *request) {
 }
 
 static int
-parse_request_port(const char *port, size_t port_size, uint16_t *parsed_port) {
-    // Match mqtt_client canonical request-port validation: decimal digits only,
-    // no leading zeros or signs, and a value within 1..UINT16_MAX.
-    if (parsed_port == NULL || port == NULL || port_size == 0 ||
-        memchr(port, '\0', port_size) == NULL) {
-        return -1;
-    }
-
-    const char *end = NULL;
-    errno = 0;
-    uint32_t value = strto_uint32(port, &end, 10);
-    if (errno != 0 || end == port || *end != '\0' || value == 0 ||
-        value > UINT16_MAX) {
-        return -1;
-    }
-
-    *parsed_port = (uint16_t)value;
-    return 0;
-}
-
-static int
 request_fits_register_range(const filter_t *filter, const request_t *request) {
     uint32_t end = request->register_addr;
 
@@ -198,25 +162,19 @@ filter_match(filter_t *head, request_t *request) {
         return -1;
     }
 
-    if (request->format == 0) {
-        for (filter_t *current = head; current != NULL;
-             current = current->next) {
+    if (request->format != 0 && request->format != 1) {
+        return -1;
+    }
+    for (filter_t *current = head; current != NULL; current = current->next) {
+        if (request->format == 0) {
             if (current->applies_tcp &&
                 filter_match_tcp(current, request) == 0) {
                 return 0;
             }
+        } else if (current->applies_serial &&
+                   filter_match_serial(current, request) == 0) {
+            return 0;
         }
-        return -1;
-    }
-    if (request->format == 1) {
-        for (filter_t *current = head; current != NULL;
-             current = current->next) {
-            if (current->applies_serial &&
-                filter_match_serial(current, request) == 0) {
-                return 0;
-            }
-        }
-        return -1;
     }
     return -1;
 }
@@ -247,7 +205,6 @@ filter_matches_modbus_fields(const filter_t *filter, const request_t *request) {
 static int
 filter_match_tcp(filter_t *filter, request_t *request) {
     char ip[sizeof("::ffff:") + sizeof(request->ip)];
-    memset(ip, 0, sizeof(ip));
     int match_hostname = 0;
 
     if (memchr(request->ip, '\0', sizeof(request->ip)) == NULL ||
@@ -259,8 +216,7 @@ filter_match_tcp(filter_t *filter, request_t *request) {
         if (request->ip_type == IP_TYPE_IPV4) {
             snprintf(ip, sizeof(ip), "::ffff:%s", request->ip);
         } else if (request->ip_type == IP_TYPE_IPV6) {
-            strncpy(ip, request->ip, sizeof(ip));
-            ip[sizeof(ip) - 1] = '\0';
+            snprintf(ip, sizeof(ip), "%s", request->ip);
         } else {
             return -1;
         }
@@ -289,11 +245,9 @@ filter_match_tcp(filter_t *filter, request_t *request) {
     if (!filter->has_port_range) {
         return -1;
     }
-    uint16_t port = 0;
-    if (parse_request_port(request->port, sizeof(request->port), &port) != 0) {
-        return -1;
-    }
-    if (port < filter->port_min || port > filter->port_max) {
+    uint32_t port = 0;
+    if (parse_canonical_uint32(request->port, 1, UINT16_MAX, &port) != 0 ||
+        port < filter->port_min || port > filter->port_max) {
         return -1;
     }
 

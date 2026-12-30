@@ -110,7 +110,6 @@ typedef struct automation_event {
     int succeeded;
     int response_transformed;
     int transform_failed;
-    int result_callback_emitted;
     request_t request;
     struct automation_event *next;
 } automation_event_t;
@@ -510,6 +509,21 @@ automation_protected_trampoline(lua_State *state) {
 }
 
 static int
+automation_pcall(lua_State *state, int argument_count, int result_count) {
+    int status = lua_pcall(state, argument_count, result_count, 0);
+    if (status == LUA_ERRMEM) {
+        memory_error_pending = 1;
+    }
+    return status;
+}
+
+static int
+automation_push_registry_function(lua_State *state, const char *key) {
+    automation_registry_get(state, key);
+    return lua_isfunction(state, -1) ? 0 : -1;
+}
+
+static int
 automation_run_protected(automation_lua_operation_t operation, void *data) {
     if (automation_state == NULL || protected_trampoline_ref < 0) {
         return -1;
@@ -522,7 +536,7 @@ automation_run_protected(automation_lua_operation_t operation, void *data) {
     context.operation = operation;
     context.data = data;
     lua_pushlightuserdata(automation_state, &context);
-    return lua_pcall(automation_state, 1, 0, 0);
+    return automation_pcall(automation_state, 1, 0);
 }
 
 static void
@@ -646,7 +660,9 @@ automation_end_budget_chain(void) {
     }
 }
 
+#if LUA_VERSION_NUM >= 502
 static unsigned int automation_gc_counter;
+#endif
 
 static int
 automation_run_budgeted(const char *label,
@@ -659,11 +675,10 @@ automation_run_budgeted(const char *label,
     // Lua 5.1/LuaJIT do not retry allocations after GC on failure; reclaim
     // unreachable garbage left by a previous rejected allocation when memory
     // pressure is high or periodically, rather than on every callback.
-    automation_gc_counter++;
 #if LUA_VERSION_NUM < 502
-    // Lua 5.1/LuaJIT do not retry allocations after GC on failure.
     automation_collect_garbage(automation_state);
 #else
+    automation_gc_counter++;
     if (automation_memory_used >= AUTOMATION_MEMORY_LIMIT / 2U ||
         (automation_gc_counter % 64U) == 0U) {
         automation_collect_garbage(automation_state);
@@ -709,9 +724,6 @@ automation_run_budgeted(const char *label,
     if (!chain_member) {
         callback_deadline_ms = 0;
     }
-    if (status == LUA_ERRMEM) {
-        memory_error_pending = 1;
-    }
     if (memory_error_pending) {
         automation_collect_garbage(automation_state);
         memory_error_pending = 0;
@@ -740,10 +752,7 @@ lua_automation_pcall(lua_State *state) {
     if (argument_count < 1) {
         return luaL_error(state, "bad argument #1 to 'pcall' (value expected)");
     }
-    int status = lua_pcall(state, argument_count - 1, LUA_MULTRET, 0);
-    if (status == LUA_ERRMEM) {
-        memory_error_pending = 1;
-    }
+    int status = automation_pcall(state, argument_count - 1, LUA_MULTRET);
     // Script pcall/xpcall must not be able to swallow instruction or deadline
     // exhaustion; re-raise until the protected top-level callback catches it.
     if (automation_abort_pending()) {
@@ -778,10 +787,7 @@ lua_automation_xpcall(lua_State *state) {
 #if LUA_VERSION_NUM < 502
     lua_settop(state, 2);
 #endif
-    int status = lua_pcall(state, target_argument_count, LUA_MULTRET, 0);
-    if (status == LUA_ERRMEM) {
-        memory_error_pending = 1;
-    }
+    int status = automation_pcall(state, target_argument_count, LUA_MULTRET);
     if (automation_abort_pending()) {
         return automation_clear_and_raise_abort(state);
     }
@@ -800,10 +806,7 @@ lua_automation_xpcall(lua_State *state) {
 
     // Stack is [handler, error]. Invoke the message handler in a protected
     // call so an error or instruction exhaustion inside it stays contained.
-    int handler_status = lua_pcall(state, 1, 1, 0);
-    if (handler_status == LUA_ERRMEM) {
-        memory_error_pending = 1;
-    }
+    int handler_status = automation_pcall(state, 1, 1);
     if (automation_abort_pending()) {
         return automation_clear_and_raise_abort(state);
     }
@@ -867,16 +870,12 @@ automation_call_registry_function(lua_State *state,
                                   const char *key,
                                   int result_count) {
     int argument_count = lua_gettop(state);
-    automation_registry_get(state, key);
-    if (!lua_isfunction(state, -1)) {
+    if (automation_push_registry_function(state, key) != 0) {
         return luaL_error(state, "automation helper unavailable");
     }
     lua_insert(state, 1);
-    int status = lua_pcall(state, argument_count, result_count, 0);
+    int status = automation_pcall(state, argument_count, result_count);
     if (status != LUA_OK) {
-        if (status == LUA_ERRMEM) {
-            memory_error_pending = 1;
-        }
         return lua_error(state);
     }
     return result_count == LUA_MULTRET ? lua_gettop(state) : result_count;
@@ -902,56 +901,35 @@ lua_automation_string_rep(lua_State *state) {
     size_t separator_length = 0;
     luaL_optlstring(state, 3, "", &separator_length);
 
-    int too_large = 0;
-    lua_Integer count = 0;
-#if LUA_VERSION_NUM >= 503
-    if (lua_type(state, 2) == LUA_TNUMBER && lua_isinteger(state, 2)) {
-        lua_Integer parsed = lua_tointeger(state, 2);
-        if (parsed <= 0) {
-            count = 0;
-        } else if (parsed > (lua_Integer)AUTOMATION_MEMORY_LIMIT) {
-            too_large = 1;
-        } else {
-            count = parsed;
-        }
-    } else
-#endif
-    {
-        if (lua_type(state, 2) != LUA_TNUMBER) {
-            return luaL_argerror(state, 2, "number expected");
-        }
-        lua_Number raw = lua_tonumber(state, 2);
-        // Reject NaN/infinity and non-integral counts. Values beyond 2^53 are
-        // already integral as doubles, so only inspect the exact range.
-        if (raw != raw || raw > DBL_MAX || raw < -DBL_MAX) {
+    uint64_t limit = AUTOMATION_MEMORY_LIMIT;
+    uint64_t repeat_count = limit + 1;
+    if (lua_type(state, 2) != LUA_TNUMBER) {
+        return luaL_argerror(state, 2, "number expected");
+    }
+    lua_Number raw = lua_tonumber(state, 2);
+    // Reject NaN/infinity and non-integral counts. Values beyond 2^53 are
+    // already integral as doubles, so only inspect the exact range.
+    if (raw != raw || raw > DBL_MAX || raw < -DBL_MAX) {
+        return luaL_argerror(state, 2, "number has no integer representation");
+    }
+    if (raw >= -9007199254740992.0 && raw <= 9007199254740992.0) {
+        long long parsed = (long long)raw;
+        if ((lua_Number)parsed != raw) {
             return luaL_argerror(
                 state, 2, "number has no integer representation");
         }
-        if (raw >= -9007199254740992.0 && raw <= 9007199254740992.0) {
-            long long parsed = (long long)raw;
-            if ((lua_Number)parsed != raw) {
-                return luaL_argerror(
-                    state, 2, "number has no integer representation");
-            }
-            if (parsed <= 0) {
-                count = 0;
-            } else if (parsed > (long long)AUTOMATION_MEMORY_LIMIT) {
-                too_large = 1;
-            } else {
-                count = (lua_Integer)parsed;
-            }
-        } else if (raw < 0) {
-            count = 0;
-        } else {
-            too_large = 1;
+        if (parsed <= 0) {
+            repeat_count = 0;
+        } else if ((uint64_t)parsed <= limit) {
+            repeat_count = (uint64_t)parsed;
         }
+    } else if (raw < 0) {
+        repeat_count = 0;
     }
 
-    uint64_t limit = AUTOMATION_MEMORY_LIMIT;
     uint64_t base_length = (uint64_t)length;
     uint64_t separator = (uint64_t)separator_length;
-    uint64_t repeat_count = (uint64_t)count;
-    if (too_large) {
+    if (repeat_count > limit) {
         // Only an empty result can be valid for a huge repeat count: empty
         // base string and no separator.
         if (base_length == 0 && separator == 0) {
@@ -960,12 +938,9 @@ lua_automation_string_rep(lua_State *state) {
         }
         return luaL_error(state, "string.rep result exceeds memory limit");
     }
-    if (count == 0) {
+    if (repeat_count == 0) {
         lua_pushliteral(state, "");
         return 1;
-    }
-    if (base_length > limit || repeat_count > limit) {
-        return luaL_error(state, "string.rep result exceeds memory limit");
     }
     uint64_t total = 0;
     if (base_length > 0) {
@@ -981,9 +956,6 @@ lua_automation_string_rep(lua_State *state) {
         }
         total += separator * gaps;
     }
-    if (total > limit) {
-        return luaL_error(state, "string.rep result exceeds memory limit");
-    }
     if (total == 0) {
         lua_pushliteral(state, "");
         return 1;
@@ -995,37 +967,16 @@ lua_automation_string_rep(lua_State *state) {
 }
 
 static int
-lua_automation_string_bounded_transform(lua_State *state,
-                                        const char *registry_key) {
+lua_automation_string_bounded_transform(lua_State *state) {
+    const char *registry_key = lua_tostring(state, lua_upvalueindex(1));
+    if (registry_key == NULL) {
+        return luaL_error(state, "automation helper unavailable");
+    }
     size_t length = 0;
     luaL_checklstring(state, 1, &length);
     uint64_t cost = (uint64_t)length / 64U + 1U;
     automation_charge_instruction_cost(state, cost);
     return automation_call_registry_function(state, registry_key, 1);
-}
-
-static int
-lua_automation_string_lower(lua_State *state) {
-    return lua_automation_string_bounded_transform(
-        state, AUTOMATION_REGISTRY_STRING_LOWER);
-}
-
-static int
-lua_automation_string_upper(lua_State *state) {
-    return lua_automation_string_bounded_transform(
-        state, AUTOMATION_REGISTRY_STRING_UPPER);
-}
-
-static int
-lua_automation_string_sub(lua_State *state) {
-    return lua_automation_string_bounded_transform(
-        state, AUTOMATION_REGISTRY_STRING_SUB);
-}
-
-static int
-lua_automation_string_reverse(lua_State *state) {
-    return lua_automation_string_bounded_transform(
-        state, AUTOMATION_REGISTRY_STRING_REVERSE);
 }
 
 static int
@@ -1343,19 +1294,16 @@ lua_automation_table_sort(lua_State *state) {
     }
     automation_charge_instruction_cost(state, sort_cost);
 
-    automation_registry_get(state, AUTOMATION_REGISTRY_TABLE_SORT);
-    if (!lua_isfunction(state, -1)) {
+    if (automation_push_registry_function(
+            state, AUTOMATION_REGISTRY_TABLE_SORT) != 0) {
         return luaL_error(state, "automation helper unavailable");
     }
     lua_pushvalue(state, snapshot);
     if (custom_comparator) {
         lua_pushvalue(state, 2);
     }
-    int status = lua_pcall(state, custom_comparator ? 2 : 1, 0, 0);
+    int status = automation_pcall(state, custom_comparator ? 2 : 1, 0);
     if (status != LUA_OK) {
-        if (status == LUA_ERRMEM) {
-            memory_error_pending = 1;
-        }
         return lua_error(state);
     }
     for (size_t i = 1; i <= length; i++) {
@@ -1488,8 +1436,8 @@ lua_gateway_now_ms(lua_State *state) {
 
 static uint16_t
 automation_request_value_count(const request_t *request) {
-    return (request->function <= 4 || request->function == 15 ||
-            request->function == 16)
+    return (request_function_is_read(request->function) ||
+            request_function_is_multi_write(request->function))
                ? request->register_count
                : 0;
 }
@@ -1539,37 +1487,54 @@ automation_push_request(lua_State *state, const request_t *request) {
     automation_push_request_common(state, request, 0);
 }
 
+// Returns 0 when present and valid, 1 when absent and optional, -1 otherwise.
+static int
+automation_read_integer_field(lua_State *state,
+                              int table,
+                              const char *key,
+                              lua_Integer minimum,
+                              lua_Integer maximum,
+                              int optional,
+                              lua_Integer *value) {
+    automation_raw_get_field(state, table, key);
+    if (lua_isnil(state, -1)) {
+        lua_pop(state, 1);
+        return optional ? 1 : -1;
+    }
+    int result = automation_get_integer(state, -1, minimum, maximum, value);
+    lua_pop(state, 1);
+    return result == 0 ? 0 : -1;
+}
+
 static int
 automation_request_from_table(lua_State *state, int index, request_t *request) {
     int table = automation_abs_index(state, index);
     if (!lua_istable(state, table)) {
         return -1;
     }
-    automation_raw_get_field(state, table, "address");
-    if (!lua_isnil(state, -1)) {
-        lua_Integer address;
-        if (automation_get_integer(state, -1, 1, 65536, &address) != 0) {
-            lua_pop(state, 1);
-            return -1;
-        }
-        request->register_addr = (uint32_t)address - 1;
+    lua_Integer value = 0;
+    int field_result = automation_read_integer_field(
+        state, table, "address", 1, REQUEST_MAX_ADDRESS_ONE_BASED, 1, &value);
+    if (field_result < 0) {
+        return -1;
     }
-    lua_pop(state, 1);
+    if (field_result == 0) {
+        request->register_addr = (uint32_t)value - 1;
+    }
 
-    automation_raw_get_field(state, table, "count");
-    if (!lua_isnil(state, -1)) {
-        lua_Integer max_count = request->function == 6 ? UINT16_MAX : 123;
-        if (request->function >= 1 && request->function <= 4) {
-            max_count = 125;
-        }
-        lua_Integer count;
-        if (automation_get_integer(state, -1, 0, max_count, &count) != 0) {
-            lua_pop(state, 1);
-            return -1;
-        }
-        request->register_count = (uint16_t)count;
+    lua_Integer max_count =
+        request->function == 6 ? UINT16_MAX : REQUEST_MAX_WRITE_REGISTERS;
+    if (request_function_is_read(request->function)) {
+        max_count = REQUEST_MAX_READ_REGISTERS;
     }
-    lua_pop(state, 1);
+    field_result = automation_read_integer_field(
+        state, table, "count", 0, max_count, 1, &value);
+    if (field_result < 0) {
+        return -1;
+    }
+    if (field_result == 0) {
+        request->register_count = (uint16_t)value;
+    }
 
     automation_raw_get_field(state, table, "values");
     if (!lua_istable(state, -1)) {
@@ -1577,20 +1542,20 @@ automation_request_from_table(lua_State *state, int index, request_t *request) {
         return -1;
     }
     size_t count = lua_rawlen(state, -1);
-    size_t max_values = request->function <= 4 ? 125 : 123;
-    if (count > max_values ||
-        ((request->function == 5 || request->function == 6) && count != 0) ||
-        ((request->function == 15 || request->function == 16) &&
-         count != request->register_count)) {
-        lua_pop(state, 1);
-        return -1;
-    }
+    size_t max_values = request_function_is_read(request->function)
+                            ? REQUEST_MAX_READ_REGISTERS
+                            : REQUEST_MAX_WRITE_REGISTERS;
     lua_Integer max_value = (request->function == 1 || request->function == 2 ||
                              request->function == 15)
                                 ? 1
                                 : UINT16_MAX;
-    if (automation_table_to_u16(state, -1, request->data, count, max_value) !=
-        0) {
+    int invalid =
+        count > max_values ||
+        ((request->function == 5 || request->function == 6) && count != 0) ||
+        ((request->function == 15 || request->function == 16) &&
+         count != request->register_count);
+    if (invalid || automation_table_to_u16(
+                       state, -1, request->data, count, max_value) != 0) {
         lua_pop(state, 1);
         return -1;
     }
@@ -1949,13 +1914,6 @@ cleanup:
     return NULL;
 }
 
-static void
-automation_close_modbus(const request_t *request,
-                        modbus_t *ctx,
-                        int *serial_lock_fd) {
-    automation_release_modbus(request, ctx, serial_lock_fd, 1);
-}
-
 static int
 automation_open_auxiliary_modbus(lua_State *state,
                                  request_t *request,
@@ -1998,7 +1956,7 @@ automation_finalize_auxiliary_modbus(lua_State *state,
             error_message = "automation callback time budget exceeded";
         }
     }
-    automation_close_modbus(request, ctx, serial_lock_fd);
+    automation_release_modbus(request, ctx, serial_lock_fd, 1);
     return error_message != NULL ? automation_push_error(state, error_message)
                                  : 0;
 }
@@ -2010,9 +1968,12 @@ lua_gateway_read_registers(lua_State *state) {
     }
     lua_Integer address = 0;
     lua_Integer count = 0;
-    if (automation_get_integer(state, 1, 1, 65536, &address) != 0 ||
-        automation_get_integer(state, 2, 1, 125, &count) != 0 ||
-        active_request == NULL || address + count - 1 > 65536) {
+    if (automation_get_integer(
+            state, 1, 1, REQUEST_MAX_ADDRESS_ONE_BASED, &address) != 0 ||
+        automation_get_integer(
+            state, 2, 1, REQUEST_MAX_READ_REGISTERS, &count) != 0 ||
+        active_request == NULL ||
+        address + count - 1 > REQUEST_MAX_ADDRESS_ONE_BASED) {
         return luaL_error(state, "invalid Modbus read");
     }
 
@@ -2032,7 +1993,7 @@ lua_gateway_read_registers(lua_State *state) {
         return open_error;
     }
 
-    uint16_t values[125];
+    uint16_t values[REQUEST_MAX_READ_REGISTERS];
     int result = automation_modbus_read_registers(
         ctx, (int)request.register_addr, request.register_count, values);
     int finalize_error = automation_finalize_auxiliary_modbus(
@@ -2050,14 +2011,16 @@ lua_gateway_write_registers(lua_State *state) {
         return automation_push_error(state, "gateway is shutting down");
     }
     lua_Integer address = 0;
-    if (automation_get_integer(state, 1, 1, 65536, &address) != 0) {
+    if (automation_get_integer(
+            state, 1, 1, REQUEST_MAX_ADDRESS_ONE_BASED, &address) != 0) {
         return luaL_error(state, "invalid Modbus write");
     }
     luaL_checktype(state, 2, LUA_TTABLE);
     size_t count = lua_rawlen(state, 2);
     uint64_t last_address = (uint64_t)address + count - 1;
-    if (active_request == NULL || count == 0 || count > 123 ||
-        last_address > 65536) {
+    if (active_request == NULL || count == 0 ||
+        count > REQUEST_MAX_WRITE_REGISTERS ||
+        last_address > REQUEST_MAX_ADDRESS_ONE_BASED) {
         return luaL_error(state, "invalid Modbus write");
     }
 
@@ -2123,16 +2086,17 @@ automation_request_from_target(lua_State *state,
     if (automation_config == NULL || !lua_istable(state, table)) {
         return -1;
     }
-    automation_raw_get_field(state, table, "id");
-    lua_Integer parsed_id;
-    if (automation_get_integer(
-            state, -1, 1, (lua_Integer)AUTOMATION_TARGET_ID_MAX, &parsed_id) !=
-        0) {
-        lua_pop(state, 1);
+    lua_Integer parsed_id = 0;
+    if (automation_read_integer_field(state,
+                                      table,
+                                      "id",
+                                      1,
+                                      (lua_Integer)AUTOMATION_TARGET_ID_MAX,
+                                      0,
+                                      &parsed_id) != 0) {
         return -1;
     }
     unsigned int id = (unsigned int)parsed_id;
-    lua_pop(state, 1);
     for (size_t i = 0; i < AUTOMATION_TARGET_CAPACITY; i++) {
         if (targets[i].id == id) {
             *request = targets[i].request;
@@ -2162,15 +2126,17 @@ lua_gateway_submit_write_to(lua_State *state) {
     }
 
     lua_Integer address = 0;
-    if (automation_get_integer(state, 2, 1, 65536, &address) != 0) {
+    if (automation_get_integer(
+            state, 2, 1, REQUEST_MAX_ADDRESS_ONE_BASED, &address) != 0) {
         return automation_push_error(state, "invalid Modbus write");
     }
     size_t count = lua_rawlen(state, 3);
-    if (count == 0 || count > 123 || (uint64_t)address + count - 1 > 65536) {
+    if (count == 0 || count > REQUEST_MAX_WRITE_REGISTERS ||
+        (uint64_t)address + count - 1 > REQUEST_MAX_ADDRESS_ONE_BASED) {
         return automation_push_error(state, "invalid Modbus write");
     }
 
-    uint16_t values[123];
+    uint16_t values[REQUEST_MAX_WRITE_REGISTERS];
     if (automation_table_to_u16(state, 3, values, count, UINT16_MAX) != 0) {
         return automation_push_error(state, "write values must be integers");
     }
@@ -2182,9 +2148,7 @@ lua_gateway_submit_write_to(lua_State *state) {
     request.function = 16;
     request.register_addr = (uint32_t)address - 1;
     request.register_count = (uint16_t)count;
-    for (size_t i = 0; i < count; i++) {
-        request.data[i] = values[i];
-    }
+    memcpy(request.data, values, count * sizeof(values[0]));
     request.internal = true;
     request.mosq = NULL;
     request.cookie = 0;
@@ -2236,8 +2200,7 @@ lua_gateway_submit_write_to(lua_State *state) {
 static int
 lua_automation_setmetatable(lua_State *state) {
     if (lua_istable(state, 2)) {
-        lua_pushstring(state, "__gc");
-        lua_rawget(state, 2);
+        automation_raw_get_field(state, 2, "__gc");
         int has_gc = !lua_isnil(state, -1);
         lua_pop(state, 1);
         if (has_gc) {
@@ -2245,14 +2208,8 @@ lua_automation_setmetatable(lua_State *state) {
                               "automation cannot define __gc finalizers");
         }
     }
-    int argument_count = lua_gettop(state);
-    automation_registry_get(state, AUTOMATION_REGISTRY_SETMETATABLE);
-    if (!lua_isfunction(state, -1)) {
-        return luaL_error(state, "setmetatable unavailable");
-    }
-    lua_insert(state, 1);
-    lua_call(state, argument_count, 1);
-    return 1;
+    return automation_call_registry_function(
+        state, AUTOMATION_REGISTRY_SETMETATABLE, 1);
 }
 
 typedef struct {
@@ -2275,7 +2232,12 @@ automation_wrap_functions(lua_State *state,
         }
         lua_pop(state, 1);
         lua_pushstring(state, bindings[i].name);
-        lua_pushcfunction(state, bindings[i].wrapper);
+        if (bindings[i].registry_key != NULL) {
+            lua_pushstring(state, bindings[i].registry_key);
+            lua_pushcclosure(state, bindings[i].wrapper, 1);
+        } else {
+            lua_pushcfunction(state, bindings[i].wrapper);
+        }
         lua_rawset(state, table);
     }
 }
@@ -2308,9 +2270,8 @@ automation_harden_library(lua_State *state,
     lua_pop(state, 1);
 }
 
-static int
-automation_setup_environment(lua_State *state, void *data) {
-    (void)data;
+static void
+automation_open_libraries(lua_State *state) {
     static const struct {
         const char *name;
         lua_CFunction open_function;
@@ -2324,7 +2285,10 @@ automation_setup_environment(lua_State *state, void *data) {
             state, libraries[i].name, libraries[i].open_function, 1);
         lua_pop(state, 1);
     }
+}
 
+static void
+automation_setup_core_globals(lua_State *state) {
     automation_push_global_table(state);
     static const automation_wrapper_binding_t core_bindings[] = {
         {"setmetatable",
@@ -2360,7 +2324,10 @@ automation_setup_environment(lua_State *state, void *data) {
                                  sizeof(disabled_globals) /
                                      sizeof(disabled_globals[0]));
     lua_pop(state, 1);
+}
 
+static void
+automation_setup_string_library(lua_State *state) {
     // Pattern matching and binary packing run in C without instruction
     // hooks, so disable them before wrapping safe string helpers.
     const char *disabled_string_functions[] = {"dump",
@@ -2376,14 +2343,16 @@ automation_setup_environment(lua_State *state, void *data) {
         {"rep", AUTOMATION_REGISTRY_STRING_REP, lua_automation_string_rep},
         {"lower",
          AUTOMATION_REGISTRY_STRING_LOWER,
-         lua_automation_string_lower},
+         lua_automation_string_bounded_transform},
         {"upper",
          AUTOMATION_REGISTRY_STRING_UPPER,
-         lua_automation_string_upper},
-        {"sub", AUTOMATION_REGISTRY_STRING_SUB, lua_automation_string_sub},
+         lua_automation_string_bounded_transform},
+        {"sub",
+         AUTOMATION_REGISTRY_STRING_SUB,
+         lua_automation_string_bounded_transform},
         {"reverse",
          AUTOMATION_REGISTRY_STRING_REVERSE,
-         lua_automation_string_reverse},
+         lua_automation_string_bounded_transform},
         {"format",
          AUTOMATION_REGISTRY_STRING_FORMAT,
          lua_automation_string_format},
@@ -2398,7 +2367,10 @@ automation_setup_environment(lua_State *state, void *data) {
                               string_functions,
                               sizeof(string_functions) /
                                   sizeof(string_functions[0]));
+}
 
+static void
+automation_setup_table_library(lua_State *state) {
     // table.move is a bulk C loop that cannot be interrupted by hooks.
     // Lua 5.1/LuaJIT likewise expose table.foreach/foreachi and
     // maxn/getn/setn; Lua 5.2+ exposes pack/unpack. Disable unwrapped C
@@ -2430,7 +2402,10 @@ automation_setup_environment(lua_State *state, void *data) {
         sizeof(disabled_table_functions) / sizeof(disabled_table_functions[0]),
         table_functions,
         sizeof(table_functions) / sizeof(table_functions[0]));
+}
 
+static void
+automation_setup_gateway_table(lua_State *state) {
     lua_newtable(state);
     automation_set_cfunction_field(state, "log", lua_gateway_log);
     automation_set_cfunction_field(state, "now_ms", lua_gateway_now_ms);
@@ -2442,6 +2417,16 @@ automation_setup_environment(lua_State *state, void *data) {
         state, "submit_write_to", lua_gateway_submit_write_to);
     automation_set_raw_global(state, "gateway", -1);
     lua_pop(state, 1);
+}
+
+static int
+automation_setup_environment(lua_State *state, void *data) {
+    (void)data;
+    automation_open_libraries(state);
+    automation_setup_core_globals(state);
+    automation_setup_string_library(state);
+    automation_setup_table_library(state);
+    automation_setup_gateway_table(state);
     return 0;
 }
 
@@ -2450,20 +2435,21 @@ typedef struct {
     int loaded;
 } automation_script_context_t;
 
-static int
-automation_load_script_operation(lua_State *state, void *data) {
-    automation_script_context_t *script = data;
-    script->loaded = 0;
+static void
+automation_read_script_file(const char *path,
+                            char **buffer_out,
+                            size_t *length_out) {
+    *buffer_out = NULL;
+    *length_out = 0;
     // Open once so the type/size check and the loaded bytes refer to the same
     // file description. O_NONBLOCK keeps a FIFO path from blocking at open,
     // and O_NOFOLLOW rejects a symlink swapped in after configuration parsing.
-    int fd = open(script->path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0) {
-        return 0;
+        return;
     }
 
     char *buffer = NULL;
-    int load_status = LUA_OK;
     size_t length = 0;
     struct stat info;
     if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
@@ -2489,11 +2475,28 @@ automation_load_script_operation(lua_State *state, void *data) {
             break;
         }
     }
-    close(fd);
-    fd = -1;
-    if (read_error != 0 || length > AUTOMATION_SCRIPT_SIZE_LIMIT) {
-        goto cleanup;
+    if (read_error == 0 && length <= AUTOMATION_SCRIPT_SIZE_LIMIT) {
+        *buffer_out = buffer;
+        *length_out = length;
+        buffer = NULL;
     }
+
+cleanup:
+    close(fd);
+    free(buffer);
+}
+
+static int
+automation_load_script_operation(lua_State *state, void *data) {
+    automation_script_context_t *script = data;
+    script->loaded = 0;
+    char *buffer = NULL;
+    size_t length = 0;
+    automation_read_script_file(script->path, &buffer, &length);
+    if (buffer == NULL) {
+        return 0;
+    }
+
     size_t offset = 0;
     if (length > 0 && buffer[0] == '#') {
         do {
@@ -2504,29 +2507,23 @@ automation_load_script_operation(lua_State *state, void *data) {
         }
     }
     if (offset < length && (unsigned char)buffer[offset] == 0x1b) {
-        goto cleanup;
+        free(buffer);
+        return 0;
     }
 #if LUA_VERSION_NUM >= 502
-    load_status = luaL_loadbufferx(
+    int load_status = luaL_loadbufferx(
         state, buffer + offset, length - offset, script->path, "t");
 #else
-    load_status =
+    int load_status =
         luaL_loadbuffer(state, buffer + offset, length - offset, script->path);
 #endif
+    free(buffer);
     if (load_status != LUA_OK) {
         lua_pop(state, 1);
-        goto cleanup;
+        return 0;
     }
-    free(buffer);
-    buffer = NULL;
     script->loaded = 1;
     lua_call(state, 0, 0);
-
-cleanup:
-    if (fd >= 0) {
-        close(fd);
-    }
-    free(buffer);
     return 0;
 }
 
@@ -2670,7 +2667,6 @@ automation_init(const char *script_path) {
         return 0;
     }
 
-    automation_memory_used = 0;
     automation_state =
         lua_newstate(automation_lua_alloc, &automation_memory_used);
     if (automation_state == NULL) {
@@ -2689,7 +2685,6 @@ automation_init(const char *script_path) {
 
     automation_script_context_t script = {
         .path = script_path,
-        .loaded = 0,
     };
     if (automation_run_budgeted("automation script failed",
                                 automation_load_script_operation,
@@ -2728,6 +2723,7 @@ automation_shutdown(void) {
     in_internal_write_callback = 0;
     memory_error_pending = 0;
     automation_memory_used = 0;
+    callback_allocated_bytes = 0;
     automation_config = NULL;
     active_config = NULL;
     active_request = NULL;
@@ -2807,31 +2803,28 @@ automation_queue_modbus_result(const request_t *request,
     }
 
     pthread_mutex_lock(&event_queue_mutex);
-    if (request->internal) {
-        if (internal_submissions_outstanding > 0) {
-            internal_submissions_outstanding--;
-        }
-        if (internal_event_queue.count >=
-            AUTOMATION_MAX_PENDING_INTERNAL_RESULTS) {
-            pthread_mutex_unlock(&event_queue_mutex);
-            free(event);
-            flog(NULL, "automation internal event queue full\n");
-            return;
-        }
-        automation_event_queue_push_back(&internal_event_queue, event);
-        pthread_mutex_unlock(&event_queue_mutex);
-        return;
+    if (request->internal && internal_submissions_outstanding > 0) {
+        internal_submissions_outstanding--;
     }
-    if (event_queue.count >= AUTOMATION_MAX_PENDING_RESULTS) {
+    automation_event_queue_t *queue =
+        request->internal ? &internal_event_queue : &event_queue;
+    size_t limit = request->internal ? AUTOMATION_MAX_PENDING_INTERNAL_RESULTS
+                                     : AUTOMATION_MAX_PENDING_RESULTS;
+    if (queue->count >= limit) {
         pthread_mutex_unlock(&event_queue_mutex);
         free(event);
-        flog(NULL, "automation event queue full\n");
-        if (mqtt_client_is_connected()) {
-            mqtt_reply_request_error(request, "automation event queue full");
+        if (request->internal) {
+            flog(NULL, "automation internal event queue full\n");
+        } else {
+            flog(NULL, "automation event queue full\n");
+            if (mqtt_client_is_connected()) {
+                mqtt_reply_request_error(request,
+                                         "automation event queue full");
+            }
         }
         return;
     }
-    automation_event_queue_push_back(&event_queue, event);
+    automation_event_queue_push_back(queue, event);
     pthread_mutex_unlock(&event_queue_mutex);
 }
 
@@ -2875,10 +2868,18 @@ automation_transform_response(request_t *request) {
 }
 
 static automation_event_t *
-automation_take_event(automation_event_queue_t *queue) {
+automation_take_event(automation_event_queue_t *queue, size_t *remaining) {
+    if (*remaining == 0) {
+        return NULL;
+    }
     pthread_mutex_lock(&event_queue_mutex);
     automation_event_t *event = automation_event_queue_pop_front(queue);
     pthread_mutex_unlock(&event_queue_mutex);
+    if (event != NULL) {
+        (*remaining)--;
+    } else {
+        *remaining = 0;
+    }
     return event;
 }
 
@@ -2911,6 +2912,69 @@ automation_emit_internal_result(const automation_event_t *event) {
 }
 
 static int
+automation_prepare_external_result(automation_event_t *event,
+                                   const char **failure_reason) {
+    if (!event->succeeded) {
+        *failure_reason = event->reason[0] != '\0' ? event->reason : NULL;
+        return 1;
+    }
+    if (!event->response_transformed) {
+        event->response_transformed = 1;
+        if (!request_is_shutting_down()) {
+            int transform_result =
+                automation_transform_response(&event->request);
+            event->transform_failed = transform_result != 0;
+        }
+    }
+    if (event->transform_failed) {
+        *failure_reason = "response automation failed";
+        return 1;
+    }
+    *failure_reason = NULL;
+    return 0;
+}
+
+static int
+automation_dispatch_external_event(automation_event_t *event,
+                                   int have_clock,
+                                   int64_t *now_ms,
+                                   int64_t dispatch_deadline,
+                                   int *result) {
+    const char *failure_reason = NULL;
+    int failed = automation_prepare_external_result(event, &failure_reason);
+    if (event->transform_failed) {
+        *result = -1;
+    }
+
+    int publish_rc =
+        failed ? mqtt_reply_request_error(&event->request, failure_reason)
+               : mqtt_reply_request_ok(&event->request);
+    if (mqtt_client_publish_retryable(publish_rc)) {
+        mqtt_client_set_connected(false);
+        mqtt_client_request_reconnect();
+        automation_requeue_external_event(event);
+        return 1;
+    }
+
+    int callbacks_allowed = !request_is_shutting_down();
+    if (callbacks_allowed && have_clock &&
+        (automation_now_ms(now_ms) != 0 || *now_ms >= dispatch_deadline)) {
+        callbacks_allowed = 0;
+    }
+    if (callbacks_allowed &&
+        automation_emit(failed ? "on_modbus_failed" : "on_modbus_succeeded",
+                        failed ? "modbus_failed" : "modbus_succeeded",
+                        failed ? failure_reason : NULL,
+                        &event->request,
+                        1,
+                        0) != 0) {
+        *result = -1;
+    }
+    free(event);
+    return 0;
+}
+
+static int
 automation_dispatch_internal(int allow_shutdown) {
     int result = 0;
     pthread_mutex_lock(&event_queue_mutex);
@@ -2934,15 +2998,8 @@ automation_dispatch_internal(int allow_shutdown) {
             (automation_now_ms(&now_ms) != 0 || now_ms >= dispatch_deadline)) {
             break;
         }
-        automation_event_t *event = NULL;
-        if (pending_internal > 0) {
-            event = automation_take_event(&internal_event_queue);
-            if (event != NULL) {
-                pending_internal--;
-            } else {
-                pending_internal = 0;
-            }
-        }
+        automation_event_t *event =
+            automation_take_event(&internal_event_queue, &pending_internal);
         if (event == NULL && pending_external > 0) {
             if (!mqtt_client_is_connected()) {
                 // Keep result replies queued until the broker connection and
@@ -2950,12 +3007,7 @@ automation_dispatch_internal(int allow_shutdown) {
                 // would fail and the reply would be lost.
                 break;
             }
-            event = automation_take_event(&event_queue);
-            if (event != NULL) {
-                pending_external--;
-            } else {
-                pending_external = 0;
-            }
+            event = automation_take_event(&event_queue, &pending_external);
         }
         if (event == NULL) {
             break;
@@ -2970,59 +3022,10 @@ automation_dispatch_internal(int allow_shutdown) {
             continue;
         }
 
-        int failed;
-        const char *failure_reason = NULL;
-        if (event->succeeded) {
-            if (!event->response_transformed) {
-                if (request_is_shutting_down()) {
-                    event->response_transformed = 1;
-                } else {
-                    int transform_result =
-                        automation_transform_response(&event->request);
-                    event->response_transformed = 1;
-                    event->transform_failed = transform_result != 0;
-                }
-            }
-            if (event->transform_failed) {
-                result = -1;
-                failure_reason = "response automation failed";
-            }
-            failed = event->transform_failed;
-        } else {
-            failed = 1;
-            if (event->reason[0] != '\0') {
-                failure_reason = event->reason;
-            }
-        }
-
-        int publish_rc =
-            failed ? mqtt_reply_request_error(&event->request, failure_reason)
-                   : mqtt_reply_request_ok(&event->request);
-        if (mqtt_client_publish_retryable(publish_rc)) {
-            mqtt_client_set_connected(false);
-            mqtt_client_request_reconnect();
-            automation_requeue_external_event(event);
+        if (automation_dispatch_external_event(
+                event, have_clock, &now_ms, dispatch_deadline, &result)) {
             break;
         }
-
-        int callbacks_allowed = !request_is_shutting_down();
-        if (callbacks_allowed && have_clock &&
-            (automation_now_ms(&now_ms) != 0 || now_ms >= dispatch_deadline)) {
-            callbacks_allowed = 0;
-        }
-        if (callbacks_allowed && !event->result_callback_emitted) {
-            event->result_callback_emitted = 1;
-            if (automation_emit(failed ? "on_modbus_failed"
-                                       : "on_modbus_succeeded",
-                                failed ? "modbus_failed" : "modbus_succeeded",
-                                failed ? failure_reason : NULL,
-                                &event->request,
-                                1,
-                                0) != 0) {
-                result = -1;
-            }
-        }
-        free(event);
     }
     active_dispatch_deadline_ms = previous_dispatch_deadline;
     return result;

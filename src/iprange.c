@@ -18,7 +18,6 @@
  */
 
 #include <arpa/inet.h>
-#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -61,24 +60,6 @@ ip_in_range(const char *ip, const iprange_t *iprange) {
                               sizeof(ipaddr.s6_addr))
                ? 0
                : -1;
-}
-
-// Parse the CIDR suffix as canonical decimal digits only. Signs, whitespace,
-// leading zeros (except the value "0"), and trailing characters are rejected.
-static int
-parse_canonical_prefix(const char *text, int maximum, int *prefix) {
-    if (text == NULL || maximum < 0) {
-        return -1;
-    }
-    const char *end = NULL;
-    errno = 0;
-    uint32_t value = strto_uint32(text, &end, 10);
-    if (errno != 0 || end == text || *end != '\0' ||
-        value > (uint32_t)maximum) {
-        return -1;
-    }
-    *prefix = (int)value;
-    return 0;
 }
 
 static int
@@ -146,11 +127,13 @@ ip_cidr_to_in6(const char *ip_cidr, iprange_t *range) {
         address_is_ipv4 = 1;
     }
 
-    int prefix = 0;
+    uint32_t prefix_value = 0;
     int max_prefix = address_is_ipv4 ? 32 : 128;
-    if (parse_canonical_prefix(slash, max_prefix, &prefix) != 0) {
+    if (parse_canonical_uint32(slash, 0, (uint32_t)max_prefix, &prefix_value) !=
+        0) {
         return IP_CIDR_INVALID_CIDR;
     }
+    int prefix = (int)prefix_value;
 
     int netmask_prefix = prefix;
     if (address_is_ipv4) {
@@ -163,14 +146,10 @@ ip_cidr_to_in6(const char *ip_cidr, iprange_t *range) {
         return IP_CIDR_INVALID_CIDR;
     }
 
-    if (!address_is_ipv4 && prefix < 96 &&
-        range_overlaps_mapped_prefix(&range->ipaddr, &range->netmask)) {
-        // Reject IPv6 prefixes shorter than /96 whose network intersects the
-        // IPv4-mapped block ::ffff:0:0/96.
+    if (!address_is_ipv4 && prefix == 0) {
         return IP_CIDR_INVALID_MAPPED_PREFIX;
     }
-
-    return IP_CIDR_OK;
+    return iprange_validate(range);
 }
 
 /**

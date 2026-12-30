@@ -289,7 +289,7 @@ top_srcdir = @top_srcdir@
 AM_CPPFLAGS = -I$(srcdir) -I$(top_builddir)
 openmmg_SOURCES = config_parser.c filters.c iprange.c main.c request.c \
 	log.c mqtt_client.c $(am__append_1) $(am__append_2)
-noinst_HEADERS = canonical_uint.h config_parser.h filters.h iprange.h log.h mqtt_client.h request.h automation.h
+noinst_HEADERS = canonical_uint.h config_parser.h filters.h iprange.h log.h mqtt_client.h rate_window.h request.h automation.h
 
 # mosquitto, modbus, Lua, and pthread
 openmmg_CFLAGS = @MOSQUITTO_CFLAGS@ @MODBUS_CFLAGS@ @LUA_CFLAGS@
