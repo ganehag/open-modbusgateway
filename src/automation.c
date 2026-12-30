@@ -199,6 +199,16 @@ automation_collect_garbage(lua_State *state) {
 }
 
 static void
+automation_reclaim_after_memory_error(lua_State *state, int status) {
+    if (status != LUA_ERRMEM) {
+        return;
+    }
+    memory_error_pending = 1;
+    automation_collect_garbage(state);
+    memory_error_pending = 0;
+}
+
+static void
 automation_free_events(automation_event_t *event) {
     while (event != NULL) {
         automation_event_t *next = event->next;
@@ -753,6 +763,7 @@ lua_automation_pcall(lua_State *state) {
         return luaL_error(state, "bad argument #1 to 'pcall' (value expected)");
     }
     int status = automation_pcall(state, argument_count - 1, LUA_MULTRET);
+    automation_reclaim_after_memory_error(state, status);
     // Script pcall/xpcall must not be able to swallow instruction or deadline
     // exhaustion; re-raise until the protected top-level callback catches it.
     if (automation_abort_pending()) {
@@ -788,6 +799,7 @@ lua_automation_xpcall(lua_State *state) {
     lua_settop(state, 2);
 #endif
     int status = automation_pcall(state, target_argument_count, LUA_MULTRET);
+    automation_reclaim_after_memory_error(state, status);
     if (automation_abort_pending()) {
         return automation_clear_and_raise_abort(state);
     }
@@ -807,6 +819,7 @@ lua_automation_xpcall(lua_State *state) {
     // Stack is [handler, error]. Invoke the message handler in a protected
     // call so an error or instruction exhaustion inside it stays contained.
     int handler_status = automation_pcall(state, 1, 1);
+    automation_reclaim_after_memory_error(state, handler_status);
     if (automation_abort_pending()) {
         return automation_clear_and_raise_abort(state);
     }
@@ -875,6 +888,7 @@ automation_call_registry_function(lua_State *state,
     }
     lua_insert(state, 1);
     int status = automation_pcall(state, argument_count, result_count);
+    automation_reclaim_after_memory_error(state, status);
     if (status != LUA_OK) {
         return lua_error(state);
     }
@@ -1303,6 +1317,7 @@ lua_automation_table_sort(lua_State *state) {
         lua_pushvalue(state, 2);
     }
     int status = automation_pcall(state, custom_comparator ? 2 : 1, 0);
+    automation_reclaim_after_memory_error(state, status);
     if (status != LUA_OK) {
         return lua_error(state);
     }
