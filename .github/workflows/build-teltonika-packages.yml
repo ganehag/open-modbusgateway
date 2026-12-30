@@ -57,6 +57,7 @@ jobs:
           persist-credentials: false
 
       - name: Build OpenWrt package
+        shell: bash
         env:
           SDK_DIR: /opt/teltonika-sdk
         run: |
