@@ -95,18 +95,27 @@ filter_format_pinned_address(int family,
                              const char *candidate,
                              char *output,
                              size_t output_size) {
-    union {
-        struct in_addr ipv4;
-        struct in6_addr ipv6;
-    } address;
-    void *storage =
-        family == AF_INET ? (void *)&address.ipv4 : (void *)&address.ipv6;
-    if (inet_pton(family, candidate, storage) != 1) {
-        return -1;
+    if (family == AF_INET) {
+        struct in_addr address;
+        if (inet_pton(AF_INET, candidate, &address) != 1) {
+            return -1;
+        }
+        return inet_ntop(AF_INET, &address, output, (socklen_t)output_size) !=
+                       NULL
+                   ? 0
+                   : -1;
     }
-    return inet_ntop(family, storage, output, (socklen_t)output_size) != NULL
-               ? 0
-               : -1;
+    if (family == AF_INET6) {
+        struct in6_addr address;
+        if (inet_pton(AF_INET6, candidate, &address) != 1) {
+            return -1;
+        }
+        return inet_ntop(AF_INET6, &address, output, (socklen_t)output_size) !=
+                       NULL
+                   ? 0
+                   : -1;
+    }
+    return -1;
 }
 
 static int
