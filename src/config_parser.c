@@ -1434,7 +1434,7 @@ collect_hostname_candidates(const filter_t *filter,
                 continue;
             }
             const struct sockaddr_in *sin =
-                (const struct sockaddr_in *)(const void *)entry->ai_addr;
+                (const struct sockaddr_in *)entry->ai_addr;
             if (ipv4_address_is_special_use(&sin->sin_addr, allow_loopback)) {
                 reject_special_address = 1;
                 continue;
@@ -1446,7 +1446,7 @@ collect_hostname_candidates(const filter_t *filter,
                 continue;
             }
             const struct sockaddr_in6 *sin6 =
-                (const struct sockaddr_in6 *)(const void *)entry->ai_addr;
+                (const struct sockaddr_in6 *)entry->ai_addr;
             if (!is_usable_pinned_ipv6_address(&sin6->sin6_addr,
                                                sin6->sin6_scope_id)) {
                 // Drop the zone identifier would silently turn a scoped or

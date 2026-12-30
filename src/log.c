@@ -262,7 +262,12 @@ open_logfile_stream(const char *path, int *error_out) {
         goto fail;
     }
     fd = -1;
-    setbuf(stream, NULL); // disable buffering
+    errno = 0;
+    if (setvbuf(stream, NULL, _IONBF, 0) != 0) {
+        error = errno != 0 ? errno : EIO;
+        fclose(stream);
+        goto fail;
+    }
     *error_out = 0;
     return stream;
 

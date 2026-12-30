@@ -330,6 +330,18 @@ unlink_pidfile(void) {
 }
 
 static void
+release_config_locks(void) {
+    if (config_inode_lock_fd >= 0) {
+        close(config_inode_lock_fd);
+        config_inode_lock_fd = -1;
+    }
+    if (config_lock_fd >= 0) {
+        close(config_lock_fd);
+        config_lock_fd = -1;
+    }
+}
+
+static void
 notify_daemon_parent(int fd, unsigned char status) {
     if (fd < 0) {
         return;
@@ -752,7 +764,6 @@ acquire_config_lock_fd(int config_fd, const char *config_path) {
                 fchmod(lock_fd, 0644) != 0) {
                 int saved_errno = errno;
                 close(lock_fd);
-                lock_fd = -1;
                 flog(NULL,
                      "unable to secure configuration lock file in '%s': %s\n",
                      lock_dir,
@@ -763,7 +774,6 @@ acquire_config_lock_fd(int config_fd, const char *config_path) {
             if (lock_result != 0) {
                 int saved_errno = errno;
                 close(lock_fd);
-                lock_fd = -1;
                 close(dir_fd);
                 if (lock_error_is_busy(saved_errno)) {
                     flog(NULL,
@@ -1423,6 +1433,7 @@ fail:
 static void
 daemon_fail_and_exit(int status_fd) {
     unlink_pidfile();
+    release_config_locks();
     notify_daemon_parent(status_fd, 1);
     exit(EXIT_FAILURE);
 }
@@ -1457,8 +1468,10 @@ daemonize(void) {
         close(status_pipe[0]);
         if (status_ok != 0) {
             terminate_daemon_child(pid);
+            release_config_locks();
             exit(EXIT_FAILURE);
         }
+        release_config_locks();
         exit(EXIT_SUCCESS);
     }
 
@@ -1573,6 +1586,7 @@ finish_startup(config_t *config, int status) {
     unlink_pidfile();
     teardown_config_state(config);
     close_logfile();
+    release_config_locks();
     return status;
 }
 
@@ -1996,6 +2010,7 @@ shutdown:
 
     unlink_pidfile();
     close_logfile();
+    release_config_locks();
 
     return rc;
 
